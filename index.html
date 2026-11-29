@@ -18,10 +18,32 @@
 .led-green{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;color:#34d399;text-shadow:0 0 8px rgba(52,211,153,.8),0 0 16px rgba(16,185,129,.35)}
 .led-dot-on{background:#fbbf24;box-shadow:0 0 8px #fbbf24,0 0 16px rgba(251,191,36,.7);animation:ledPulse 1.6s infinite}
 .led-set-pip-on{background:#ef4444;box-shadow:0 0 8px #ef4444}
+#print-root{display:none}
+.heat-t{fill:#f8fafc;font-weight:800}.heat-s{fill:#e2e8f0}.heat-l{fill:#cbd5e1}
+@media print{
+@page{size:A4;margin:10mm}
+html,body{background:#fff!important;color:#0f172a!important}
+body.print-dossier #root{display:none!important}
+body.print-dossier #print-root{display:block!important}
+#print-root,#print-root *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.no-print{display:none!important}
+.avoid-break{break-inside:avoid;page-break-inside:avoid}
+.page-break{break-before:page;page-break-before:always}
+#print-root [class*="bg-slate-"]{background-color:#f1f5f9!important}
+#print-root [class*="border-"]{border-color:#cbd5e1!important}
+#print-root [class*="text-slate-"]{color:#475569!important}
+#print-root [class*="text-slate-100"],#print-root [class*="text-slate-200"],#print-root [class*="text-slate-300"]{color:#0f172a!important}
+#print-root .text-emerald-400{color:#047857!important}#print-root .text-sky-400,#print-root .text-sky-300{color:#0369a1!important}
+#print-root .text-amber-400{color:#b45309!important}#print-root .text-rose-400{color:#be123c!important}
+#print-root .text-violet-400{color:#6d28d9!important}#print-root .text-orange-300,#print-root .text-orange-400{color:#c2410c!important}
+#print-root .heat-t{fill:#0f172a}#print-root .heat-s,#print-root .heat-l{fill:#334155}
+#print-root h3,#print-root h4,#print-root h5,#print-root b{color:#0f172a}
+}
 </style>
 </head>
 <body>
 <div id="root"></div>
+<div id="print-root"></div>
 <script type="text/babel">
 /* ================= CLOUD (Supabase) ================= */
 const SUPABASE_URL = "https://xqrhehvyqixlpaikzyol.supabase.co";
@@ -863,8 +885,9 @@ function buildPrompt(ps, rot, kpiFn, rallies, actions) {
   } catch (e) {}
   let adv = null;
   try { adv = computeAdvancedAnalytics([{ rallies, actions: actions || [], roster: ps.map((p) => ({ number: p.number, name: p.name, role: p.role })) }], "all"); } catch (e) { adv = null; }
-  if (adv) L.push("", "DEFINIZIONI ANALISI AVANZATA: K1 = attacchi degli scambi nati da ricezione (cambio palla); K2 = attacchi degli scambi nati da battuta nostra (contrattacco/transizione). Clutch = azioni dal 18° punto (13° al quinto set) di una delle due squadre con scarto di 3 punti o meno; delta clutch = Eff clutch meno Eff normale. I campioni sono piccoli: cita questi dati solo se significativi, in tono costruttivo, senza inventare nulla.");
+  if (adv) L.push("", "DEFINIZIONI ANALISI AVANZATA: K1 = attacchi degli scambi nati da ricezione (cambio palla); K2 = attacchi degli scambi nati da battuta nostra (contrattacco/transizione). Clutch = azioni dal 18° punto (13° al quinto set) di una delle due squadre con scarto di 3 punti o meno; delta clutch = Eff clutch meno Eff normale. I campioni sono piccoli: cita questi dati solo se significativi, in tono costruttivo, senza inventare nulla. HEATMAP = distribuzione dei colpi/battute (zona di arrivo) e dei palloni ricevuti/difesi per zona Z1-Z6, calcolata solo sulle azioni con zona taggata: usa le zone dominanti e la zona più vulnerabile per dare consigli concreti. CLIP ⭐ = momenti chiave segnati dall'allenatore: commentali citando set e punteggio quando servono a spiegare il voto.");
   L.push("", "GIOCATORI:");
+  const scoreIdx = buildScoreIndex(rallies);
   ps.forEach((p) => {
     const v = kpiFn(p);
     L.push(`[ID ${p.rid != null ? p.rid : p.number}] n.${p.number} ${p.name} | ${p.role} | Minutaggio: ${v.n} scambi (~${v.setEq} set eq.)`);
@@ -878,6 +901,7 @@ function buildPrompt(ps, rot, kpiFn, rallies, actions) {
       L.push("  Saldo per rotazione con lui in campo: " + (rr.join("; ") || "n/d"));
     }
     if (adv) { try { advPlayerLines(adv, p).forEach((x) => L.push(x)); } catch (e) {} }
+    try { dossierPromptLines(p, scoreIdx).forEach((x) => L.push(x)); } catch (e) {}
     const errs = p.actions.filter((a) => a.result === "=").sort((a, b) => a.time - b.time);
     L.push("  Errori diretti (=) con rotazione e tempo: " + (errs.length ? errs.map((a) => { const rr = a.rot || (rallies.find((r) => r.id === a.rallyId) || {}).rot; return `${a.skill} (${rr ? "P" + rr : "P?"}, ${a.time > 0 ? fmt(a.time) : "live"})`; }).join("; ") : "nessuno"));
   });
@@ -1010,6 +1034,567 @@ function PlayerCard({ p, report, videoId, onClip, onEdit, onCopy, onLink, onGen,
         </button>
       </div>
     </article>
+  );
+}
+
+/* ================= DOSSIER PAGELLA (report individuale completo) ================= */
+const RES_KEYS = ["#", "+", "-", "/", "="];
+const nz = (v) => (v === null || v === undefined || isNaN(v) ? -999 : v);
+
+/* Punteggio set per set ricostruito dagli scambi chiusi (le azioni non salvano il punteggio) */
+function buildScoreIndex(rallies) {
+  const idx = {}, cur = {};
+  (rallies || []).forEach((r) => {
+    const s = r.set || 1, c = cur[s] || (cur[s] = { n: 0, a: 0 });
+    const before = c.n + "-" + c.a;
+    if (r.won) c.n++; else c.a++;
+    idx[r.id] = { set: s, before, after: c.n + "-" + c.a };
+  });
+  return { idx, cur };
+}
+function actionScore(si, a) {
+  if (!si) return "";
+  if (a.rallyId != null && si.idx[a.rallyId]) return si.idx[a.rallyId].before;
+  const c = si.cur[a.set || 1];
+  return c ? c.n + "-" + c.a : "";
+}
+/* Aggrega per zona Z1-Z6 le azioni di certi fondamentali; tollera azioni vecchie senza zona */
+function zoneAgg(acts, skills, field) {
+  const z = {}; let tagged = 0, total = 0;
+  (acts || []).forEach((a) => {
+    if (!skills.includes(a.skill) || !RES_KEYS.includes(a.result)) return;
+    total++;
+    if (ZONES.includes(a[field])) { tagged++; const c = z[a[field]] || (z[a[field]] = emptyCounts()); c[a.result] += 1; c.tot += 1; }
+  });
+  return { z, tagged, total };
+}
+function topZone(agg) { let b = null; ZONES.forEach((k) => { const c = agg.z[k]; if (c && (!b || c.tot > b.c.tot)) b = { z: k, c }; }); return b; }
+function weakZone(agg) { let w = null; ZONES.forEach((k) => { const c = agg.z[k]; if (!c || c.tot < 2) return; const pp = pct(c["#"] + c["+"], c.tot); if (!w || pp < w.pos) w = { z: k, c, pos: pp }; }); return w; }
+
+/* Tutti i dati del dossier di un giocatore. setNo: "all" o 1..5. ctx: { rallies, kpi, adv, scoreIdx } */
+function computeDossier(p, setNo, ctx) {
+  const key = p.key;
+  const acts = (p.actions || []).filter((a) => inSet(a, setNo));
+  const raw = {}, tot = emptyCounts();
+  acts.forEach((a) => {
+    if (!SKILLS.includes(a.skill) || !RES_KEYS.includes(a.result)) return;
+    const c = raw[a.skill] || (raw[a.skill] = emptyCounts());
+    c[a.result] += 1; c.tot += 1; tot[a.result] += 1; tot.tot += 1;
+  });
+  const byS = {};
+  const rows = SKILLS.map((s) => { const r = { skill: s, ...derive(raw[s] || emptyCounts()) }; byS[s] = r; return r; });
+  const kk = ctx.kpi && ctx.kpi.pl ? ctx.kpi.pl[key] : null;
+  const v = playerKpi(p, kk, setNo);
+  const ptsBy = { Battuta: 0, Attacco: 0, Muro: 0 };
+  acts.forEach((a) => { if (a.result === "#" && ptsBy[a.skill] !== undefined) ptsBy[a.skill]++; });
+  const pts = ptsBy.Battuta + ptsBy.Attacco + ptsBy.Muro;
+  const errBySkill = SKILLS.map((s) => [s, raw[s] ? raw[s]["="] : 0]).filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1]);
+  const sets = (kk && kk.sets && kk.sets.size ? Array.from(kk.sets) : Array.from(new Set(acts.map((a) => a.set || 1)))).sort((a, b) => a - b);
+  const adv = ctx.adv;
+  const cl = adv && adv.clutch.players[key];
+  const ph = adv && adv.phase.players[key];
+  const mineSa = adv ? adv.syn.sa.filter((x) => x.a === key) : [];
+  const qual = { good: emptyCounts(), hard: emptyCounts() };
+  mineSa.forEach((x) => { RES_KEYS.forEach((r) => { qual.hard[r] += x.hc[r]; qual.good[r] += x.c[r] - x.hc[r]; }); qual.hard.tot += x.hN; qual.good.tot += x.tot - x.hN; });
+  const sa = adv ? adv.syn.sa.filter((x) => x.p === key).sort((a, b) => b.tot - a.tot) : [];
+  const rot = [1, 2, 3, 4, 5, 6].map((n) => {
+    const w = (ctx.rallies || []).filter((r) => inSet(r, setNo) && r.rot === n && (r.lineup || []).includes(key));
+    const won = w.filter((r) => r.won).length;
+    return { n, tot: w.length, won, net: won * 2 - w.length };
+  });
+  const played = rot.filter((r) => r.tot > 0).sort((a, b) => (b.net - a.net) || (b.tot - a.tot));
+  const partners = adv ? adv.syn.pairs.filter((q) => (q.a === key || q.b === key) && q.n >= 3)
+    .map((q) => ({ other: q.a === key ? q.b : q.a, n: q.n, net: q.net, delta: q.delta, winPct: q.winPct }))
+    .sort((a, b) => (nz(b.delta) - nz(a.delta)) || (b.net - a.net)) : [];
+  const rd = raw.Ricezione || emptyCounts(), df = raw.Difesa || emptyCounts();
+  const rdTot = emptyCounts(); RES_KEYS.concat("tot").forEach((k) => { rdTot[k] = rd[k] + df[k]; });
+  const stars = acts.filter((a) => a.aiFlag).sort((a, b) => ((a.set || 1) - (b.set || 1)) || ((a.time || 0) - (b.time || 0)) || ((a.id || 0) - (b.id || 0)))
+    .map((a) => ({ a, score: actionScore(ctx.scoreIdx, a) }));
+  return {
+    key, rows, byS, total: derive(tot), v, sets, pts, ptsBy, errs: tot["="], errBySkill, net: v.net, pe: pts - tot["="],
+    setter: isSetter(p.role), clutch: cl ? { c: derive(cl.cl), n: derive(cl.norm) } : null,
+    phase: ph ? { k1: derive(ph.k1), k2: derive(ph.k2) } : null,
+    alz: byS.Alzata, sa, saTot: sa.reduce((s, x) => s + x.tot, 0), roleMap: adv ? adv.roleMap : {},
+    qual: { good: derive(qual.good), hard: derive(qual.hard) }, hasQual: qual.good.tot + qual.hard.tot > 0,
+    sub: adv && adv.sub.players[key] ? adv.sub.players[key] : null,
+    zOut: zoneAgg(acts, ["Attacco", "Battuta"], "targetZone"),
+    zRec: { all: zoneAgg(acts, ["Ricezione", "Difesa"], "zone"), Ricezione: zoneAgg(acts, ["Ricezione"], "zone"), Difesa: zoneAgg(acts, ["Difesa"], "zone") },
+    retRD: pct(rdTot.tot - rdTot["="], rdTot.tot), rdTot: derive(rdTot),
+    rot, bestRot: played[0] || null, worstRot: played.length > 1 ? played[played.length - 1] : null, partners, stars,
+  };
+}
+
+/* ---- Testo WhatsApp del dossier ---- */
+function dossierWhatsApp(p, d, report, videoId, setLabel) {
+  const L = ["*📋 Pagella - " + p.name + " (n. " + p.number + ")*", p.role + " · " + setLabel];
+  if (report) L.push("Voto: *" + report.voto.toFixed(1) + "*", "✅ Punto di forza: " + report.forza, "🎯 Da migliorare: " + report.consiglio);
+  L.push("", "*Impatto*",
+    "• Set giocati: " + (d.sets.length ? d.sets.join(", ") : "–") + " (" + d.v.n + " scambi)",
+    "• Punti fatti: " + d.pts + " (Bat " + d.ptsBy.Battuta + " · Att " + d.ptsBy.Attacco + " · Muro " + d.ptsBy.Muro + ") · Errori (=): " + d.errs,
+    "• Saldo ±: " + sgn(d.net) + " · Ball Retention " + pctTxt(d.v.ret),
+    d.setter ? "• Regia: Qualità " + pctTxt(d.alz.pos) + " · Conv. su alzata " + pctTxt(d.v.conv) : "• TPI: " + pctTxt(d.v.tpi));
+  if (d.clutch && d.clutch.c.tot >= CLUTCH_MIN) L.push("• Clutch: Eff " + pctTxt(d.clutch.c.eff) + " (normale " + pctTxt(d.clutch.n.eff) + ", " + d.clutch.c.tot + " tocchi)");
+  L.push("", "*Per fondamentale*");
+  d.rows.filter((r) => r.tot > 0).forEach((r) => L.push("• " + r.skill + ": " + r.tot + " (# " + r["#"] + " + " + r["+"] + " - " + r["-"] + " / " + r["/"] + " = " + r["="] + ") Pos " + pctTxt(r.pos) + " Eff " + pctTxt(r.eff)));
+  if (d.phase && (d.phase.k1.tot || d.phase.k2.tot)) L.push("", "*Attacco K1 / K2*", "• K1 (cambio palla): " + d.phase.k1.tot + " att., Eff " + pctTxt(d.phase.k1.eff), "• K2 (contrattacco): " + d.phase.k2.tot + " att., Eff " + pctTxt(d.phase.k2.eff));
+  const dz = topZone(d.zOut), rz = topZone(d.zRec.all), wz = weakZone(d.zRec.all);
+  if (dz || rz) {
+    L.push("", "*Zone*");
+    if (dz) L.push("• Colpi/battute: zona più usata " + dz.z + " (" + dz.c.tot + ", # " + dz.c["#"] + ", = " + dz.c["="] + ")");
+    if (rz) L.push("• Ricezione/difesa: più toccata " + rz.z + " (" + rz.c.tot + ")" + (wz ? ", da proteggere " + wz.z + " (Pos " + pctTxt(wz.pos) + ")" : ""));
+  }
+  if (d.bestRot) L.push("", "🔄 Miglior rotazione: P" + d.bestRot.n + " (saldo " + sgn(d.bestRot.net) + " in " + d.bestRot.tot + " scambi)");
+  if (d.partners.length) L.push("🤝 Migliore intesa: " + keyLbl(d.partners[0].other) + " (delta " + (d.partners[0].delta === null ? "n/d" : sgn(d.partners[0].delta) + "%") + ")");
+  if (d.stars.length) {
+    L.push("", "*⭐ Momenti chiave*");
+    d.stars.forEach(({ a, score }) => L.push("⭐ Set " + (a.set || 1) + (score ? " (" + score + ")" : "") + " " + a.skill + " " + a.result + (videoId && a.time > 0 ? " → https://youtu.be/" + videoId + "?t=" + Math.floor(a.time) : a.time > 0 ? " @" + fmt(a.time) : "")));
+  }
+  L.push("", "_Legenda: # punto/perfetta · + positiva · - negativa · / merito avversario · = errore. Pos = (#+ +)/tot · Eff = (# − = − ½·/)/tot_");
+  return L.join("\n");
+}
+
+/* ---- Righe aggiuntive per il prompt AI (heatmap dominanti, errori principali, clip ⭐) ---- */
+function dossierPromptLines(p, si) {
+  const out = [], acts = p.actions || [];
+  const att = zoneAgg(acts, ["Attacco", "Battuta"], "targetZone"), rec = zoneAgg(acts, ["Ricezione", "Difesa"], "zone");
+  const top = (agg) => ZONES.filter((k) => agg.z[k]).sort((a, b) => agg.z[b].tot - agg.z[a].tot).slice(0, 3);
+  if (att.tagged) out.push("  Heatmap attacco/battuta (zona di arrivo, " + att.tagged + "/" + att.total + " azioni con zona): " + top(att).map((k) => k + " " + att.z[k].tot + " colpi (# " + att.z[k]["#"] + ", = " + att.z[k]["="] + ")").join(", "));
+  if (rec.tagged) {
+    const wz = weakZone(rec);
+    out.push("  Heatmap ricezione/difesa (" + rec.tagged + "/" + rec.total + " azioni con zona): più toccate " + top(rec).map((k) => k + " " + rec.z[k].tot + " (Pos " + pctTxt(pct(rec.z[k]["#"] + rec.z[k]["+"], rec.z[k].tot)) + ")").join(", ") + (wz ? "; zona più vulnerabile " + wz.z + " (Pos " + pctTxt(wz.pos) + " su " + wz.c.tot + ")" : ""));
+  }
+  const eb = SKILLS.map((s) => [s, acts.filter((a) => a.skill === s && a.result === "=").length]).filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1]);
+  if (eb.length) out.push("  Errori principali per fondamentale: " + eb.map((x) => x[0] + " " + x[1]).join(", "));
+  const st = acts.filter((a) => a.aiFlag).sort((a, b) => ((a.set || 1) - (b.set || 1)) || ((a.time || 0) - (b.time || 0))).slice(0, 6);
+  if (st.length) out.push("  Clip ⭐ (momenti chiave segnati dall'allenatore): " + st.map((a) => { const sc = actionScore(si, a); return "Set " + (a.set || 1) + (sc ? " sul " + sc : "") + ", " + a.skill + " " + a.result + (a.time > 0 ? " @" + fmt(a.time) : ""); }).join("; "));
+  return out;
+}
+
+/* ---- Esporta / Stampa PDF: clona legenda + dossier selezionati in #print-root e apre la stampa ---- */
+function printDossier(keys, label) {
+  const root = document.getElementById("print-root");
+  if (!root) { window.print(); return; }
+  const leg = document.querySelector("[data-dossier-legend]");
+  const arts = Array.from(document.querySelectorAll("[data-dossier]")).filter((el) => keys.includes(el.getAttribute("data-key")));
+  root.innerHTML = (leg ? leg.outerHTML : "") + arts.map((el, i) => '<div class="' + (i > 0 ? "page-break" : "") + '">' + el.outerHTML + "</div>").join("");
+  const oldTitle = document.title;
+  document.title = "Pagella " + label + " - VolleyScout";
+  document.body.classList.add("print-dossier");
+  const done = () => { document.body.classList.remove("print-dossier"); root.innerHTML = ""; document.title = oldTitle; window.removeEventListener("afterprint", done); };
+  window.addEventListener("afterprint", done);
+  setTimeout(() => window.print(), 80);
+}
+
+/* ---- Componenti grafici ---- */
+const heatHsl = (t, a) => "hsla(" + Math.round(140 - 215 * Math.max(0, Math.min(1, t))) + ",72%,46%," + a + ")";
+const HEAT_GRADIENT = "linear-gradient(90deg,hsl(140,72%,46%),hsl(70,72%,46%),hsl(25,72%,46%),hsl(0,72%,46%),hsl(285,72%,46%))";
+
+function StackBar({ c, h }) {
+  const base = "flex w-full overflow-hidden rounded-full bg-slate-800 " + (h || "h-2.5");
+  if (!c || !c.tot) return <div className={base} />;
+  return (
+    <div className={base}>
+      {DIST.map(([k, cls]) => (c[k] > 0 ? <div key={k} className={cls} style={{ width: (c[k] / c.tot) * 100 + "%" }} title={k + " " + c[k]} /> : null))}
+    </div>
+  );
+}
+
+function DosH({ children, sub }) {
+  return (<div className="mb-2"><h4 className="text-sm font-bold uppercase tracking-wide text-orange-300">{children}</h4>{sub && <p className="text-[11px] text-slate-500">{sub}</p>}</div>);
+}
+
+/* Heatmap di campo Z1-Z6 (SVG responsive). kind: "out" (colpi/battute sul campo avversario) | "recv" (nostro campo) */
+function ZoneHeatMap({ title, sub, agg, kind }) {
+  const layout = ["Z4", "Z3", "Z2", "Z5", "Z6", "Z1"];
+  const maxN = Math.max(1, ...ZONES.map((z) => (agg.z[z] ? agg.z[z].tot : 0)));
+  return (
+    <div className="avoid-break rounded-xl border border-slate-800 bg-slate-900 p-3">
+      <h5 className="text-sm font-bold">{title}</h5>
+      {sub && <p className="mb-1 text-[11px] text-slate-500">{sub}</p>}
+      <svg viewBox="0 0 330 234" className="w-full" role="img" aria-label={title}>
+        <rect x="6" y="2" width="318" height="8" rx="3" style={{ fill: "#64748b" }} />
+        {layout.map((z, i) => {
+          const c = agg.z[z], d = c ? derive(c) : null, col = i % 3, row = Math.floor(i / 3), x = 6 + col * 110, y = 18 + row * 108;
+          const t = c ? c.tot / maxN : 0;
+          const ring = kind === "recv" && c && c.tot >= 2 ? TONE[toneOf(d.pos, "pos")].hex : "#64748b";
+          return (
+            <g key={z}>
+              <rect x={x} y={y} width="104" height="102" rx="10" style={{ fill: c ? heatHsl(t, 0.3 + 0.6 * t) : "rgba(100,116,139,0.14)", stroke: ring, strokeWidth: kind === "recv" && c && c.tot >= 2 ? 3 : 1 }} />
+              <text x={x + 9} y={y + 17} className="heat-l" style={{ fontSize: 13, fontWeight: 700 }}>{z}</text>
+              <text x={x + 52} y={y + 54} textAnchor="middle" className="heat-t" style={{ fontSize: 34 }}>{c ? c.tot : "–"}</text>
+              {c && <text x={x + 52} y={y + 75} textAnchor="middle" className="heat-s" style={{ fontSize: 12, fontWeight: 600 }}>{kind === "recv" ? "Pos " + pctTxt(d.pos) : "# " + c["#"] + " punti"}</text>}
+              {c && <text x={x + 52} y={y + 92} textAnchor="middle" className="heat-s" style={{ fontSize: 12, fontWeight: 600 }}>{"= " + c["="] + (c["="] === 1 ? " errore" : " errori")}</text>}
+            </g>
+          );
+        })}
+      </svg>
+      <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500"><span>pochi</span><div className="h-2 flex-1 rounded-full" style={{ background: HEAT_GRADIENT }} /><span>tanti</span></div>
+      {kind === "recv" && <p className="mt-1 text-[10px] text-slate-500">Bordo spesso: verde/azzurro = zona solida · giallo/rosso = zona da proteggere (min. 2 palloni).</p>}
+      <p className="mt-1 text-[11px] text-slate-500">
+        {agg.total === 0 ? "Nessuna azione di questo tipo nel filtro scelto." : "Dati zona disponibili per " + agg.tagged + " azioni su " + agg.total + (agg.tagged < agg.total ? " (le altre sono senza zona e non compaiono nella mappa)." : ".")}
+      </p>
+    </div>
+  );
+}
+
+function RotationBars({ rot, best }) {
+  const maxA = Math.max(1, ...rot.map((r) => Math.abs(r.net)));
+  return (
+    <div className="space-y-1.5">
+      {rot.map((r) => (
+        <div key={r.n} className="flex items-center gap-2 text-xs">
+          <span className={"w-7 font-bold " + (best && best.n === r.n && r.tot > 0 ? "text-emerald-400" : "text-slate-300")}>P{r.n}</span>
+          <div className="relative h-3.5 flex-1 rounded bg-slate-800">
+            <div className="absolute inset-y-0 left-1/2 w-px bg-slate-500" />
+            {r.tot > 0 && <div className={"absolute inset-y-0 rounded " + (r.net >= 0 ? "bg-emerald-500" : "bg-rose-500")} style={r.net >= 0 ? { left: "50%", width: (Math.abs(r.net) / maxA) * 50 + "%" } : { right: "50%", width: (Math.abs(r.net) / maxA) * 50 + "%" }} />}
+          </div>
+          <span className="w-28 text-right tabular-nums text-slate-300">{r.tot > 0 ? sgn(r.net) + " (" + r.tot + " scambi)" : "non in campo"}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DossierLegend({ open, setOpen }) {
+  const sym = [
+    ["#", "text-emerald-400", "Punto / Perfetta", "Hai fatto punto (battuta, attacco, muro) oppure la tua ricezione, alzata o difesa è stata perfetta."],
+    ["+", "text-sky-400", "Positiva / Costruttiva", "Azione buona: la squadra può costruire bene l'attacco che segue."],
+    ["−", "text-amber-400", "Negativa (giocabile ma staccata)", "La palla resta in gioco, ma torna difficile e la squadra ha meno opzioni."],
+    ["/", "text-violet-400", "Slash: merito avversario / palla di là", "Attacco murato, palla che passa di là o gesto avversario imprendibile. Non è un tuo errore: pesa poco (−0,5)."],
+    ["=", "text-rose-400", "Errore diretto", "Punto regalato all'avversario (fallo, palla fuori o in rete, ricezione persa). È la cosa che pesa di più (−1)."],
+  ];
+  const kpi = [
+    ["% Positività", "(# + +) ÷ Tot", "Quante volte hai fatto bene sul totale dei tuoi tocchi."],
+    ["% Efficienza", "(# − = − 0,5·/) ÷ Tot", "Come sopra, ma sottrae errori e slash: premia chi fa punto senza regalarne. Può anche essere negativa."],
+    ["Saldo ±", "scambi vinti − scambi persi", "Come è andata la squadra mentre eri in campo. Accanto vedi anche il bilancio personale: punti fatti meno errori."],
+    ["TPI (Total Performance Index)", "vinto +1 · perso per tuo = −1 · perso per tuo / −0,5", "Calcolato sugli scambi in cui tocchi palla, in %. Per il palleggiatore non c'è: si usa la Qualità Regia (% di alzate # e +)."],
+    ["Ball Retention", "(Tot − =) ÷ Tot", "Quanti tocchi tieni vivi senza errore diretto: più è alta, più sei affidabile."],
+    ["Fase K1 / K2", "K1 = cambio palla · K2 = contrattacco", "K1: l'azione nasce dalla ricezione della battuta avversaria. K2 (break point): nasce dopo la nostra battuta, con difesa e transizione."],
+    ["Clutch", "punti pesanti", "Quando una squadra è già almeno a 18 (13 al quinto set) e il distacco è di 3 punti o meno."],
+    ["Delta On/Off", "% vinti insieme − % vinti senza", "Quanto cambia la squadra quando giochi con un certo compagno rispetto a quando non siete in campo insieme."],
+  ];
+  return (
+    <section data-dossier-legend="1" className="avoid-break rounded-xl border border-sky-900 bg-slate-900 p-4">
+      <button onClick={() => setOpen(!open)} className="no-print flex w-full items-center justify-between text-left" aria-expanded={open}>
+        <span className="text-base font-bold text-sky-300">📖 Legenda: come leggere la tua pagella</span>
+        <span className="text-xs text-slate-400">{open ? "Nascondi ▲" : "Mostra ▼"}</span>
+      </button>
+      <h3 className="hidden text-base font-bold text-sky-300 print:block">📖 Legenda: come leggere la pagella</h3>
+      <div className={(open ? "" : "hidden ") + "print:block mt-3 space-y-4"}>
+        <div>
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">I simboli di ogni azione</p>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {sym.map((s) => (
+              <div key={s[0]} className="flex gap-3 rounded-lg bg-slate-800 p-2">
+                <div className={"flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-slate-950 text-xl font-black " + s[1]}>{s[0]}</div>
+                <div className="text-xs"><div className="font-bold text-slate-100">{s[2]}</div><div className="text-slate-400">{s[3]}</div></div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div>
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">I numeri principali</p>
+          <div className="grid gap-2 md:grid-cols-2">
+            {kpi.map((k) => (
+              <div key={k[0]} className="rounded-lg bg-slate-800 p-2 text-xs">
+                <div className="font-bold text-slate-100">{k[0]} <span className="font-mono font-normal text-orange-300">{k[1]}</span></div>
+                <div className="text-slate-400">{k[2]}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-500">Più è basso il numero di tocchi, meno la percentuale è affidabile: con pochi palloni guarda i totali, non il %.</p>
+      </div>
+    </section>
+  );
+}
+
+/* ---- Dossier del singolo giocatore ---- */
+function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink, onCopy, onPrint }) {
+  const [rm, setRm] = useState("all");
+  const nAct = (s) => (d.byS[s] ? d.byS[s].tot : 0);
+  const showAtt = !d.setter && p.role !== "Libero" && (nAct("Attacco") > 0 || (d.phase && d.phase.k1.tot + d.phase.k2.tot > 0));
+  const showRecv = p.role === "Libero" || p.role === "Schiacciatore" || nAct("Ricezione") + nAct("Difesa") > 0;
+  const rdAgg = d.zRec[rm] || d.zRec.all;
+  const cl = d.clutch, clOk = cl && cl.c.tot >= CLUTCH_MIN;
+  const clDelta = clOk && cl.c.eff !== null && cl.n.eff !== null ? cl.c.eff - cl.n.eff : null;
+  const k1 = d.phase ? d.phase.k1 : null, k2 = d.phase ? d.phase.k2 : null;
+  const phDiff = k1 && k2 && k1.tot >= 3 && k2.tot >= 3 && k1.eff !== null && k2.eff !== null ? k1.eff - k2.eff : null;
+  const topOut = topZone(d.zOut), topRec = topZone(rdAgg), weakRec = weakZone(rdAgg);
+  const allActs = (p.actions || []).slice().sort((a, b) => (a.time || 0) - (b.time || 0));
+  const subAtt = d.sub && d.sub.Attacco ? d.sub.Attacco : null;
+  return (
+    <article data-dossier="1" data-key={p.key} className="dossier space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-4">
+      <header className="flex flex-wrap items-center gap-3">
+        <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-3xl font-extrabold">{p.number}</div>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-xl font-bold leading-tight">{p.name}</h3>
+          <p className="text-sm text-slate-400">{p.role} · {setLabel} · ⭐ {d.stars.length}</p>
+        </div>
+        {report ? <div className={"rounded-xl px-4 py-2 text-3xl font-black leading-none " + gradeColor(report.voto)}>{report.voto.toFixed(1)}</div> : <div className="no-print rounded-xl border border-dashed border-slate-600 px-3 py-2 text-sm text-slate-400">Voto</div>}
+      </header>
+
+      {report && (
+        <div className="space-y-1 text-sm">
+          <p><span className="font-bold text-emerald-400">Punto di forza. </span>{report.forza}</p>
+          <p><span className="font-bold text-orange-300">Consiglio tecnico. </span>{report.consiglio}</p>
+        </div>
+      )}
+
+      <section className="avoid-break">
+        <DosH>Impatto generale</DosH>
+        <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+          <KpiCard icon="🏐" label="Set giocati" value={d.sets.length ? d.sets.join(" · ") : "–"} tone="slate" hint={d.v.n + " scambi in campo"} />
+          <KpiCard icon="🎯" label="Punti fatti (#)" value={d.pts} tone={d.pts > 0 ? "emerald" : "slate"} hint={"Battuta " + d.ptsBy.Battuta + " · Attacco " + d.ptsBy.Attacco + " · Muro " + d.ptsBy.Muro} />
+          <KpiCard icon="⚠️" label="Errori (=)" value={d.errs} tone={d.errs === 0 ? "emerald" : d.errs <= 2 ? "amber" : "rose"} hint={d.errBySkill.length ? d.errBySkill.map((x) => x[0] + " " + x[1]).join(" · ") : "nessun errore diretto"} />
+          <KpiCard icon="⚖️" label="Saldo ± (squadra)" value={sgn(d.net)} tone={d.net > 0 ? "emerald" : d.net < 0 ? "rose" : "slate"} hint={"Personale: punti − errori = " + sgn(d.pe)} />
+          {d.setter
+            ? <KpiCard icon="🧠" label="Qualità Regia" value={pctTxt(d.alz.pos)} bar={d.alz.pos} kind="pos" hint={"TPI N/A per il palleggiatore · " + d.alz.tot + " alzate · Conv. punti " + pctTxt(d.v.conv)} />
+            : <KpiCard icon="📈" label="TPI" value={pctTxt(d.v.tpi)} bar={d.v.tpi} kind="tpi" hint="Indice sugli scambi in cui tocchi palla" />}
+          <KpiCard icon="✅" label="% Positività" value={pctTxt(d.total.pos)} bar={d.total.pos} kind="pos" hint={d.total.tot + " tocchi totali"} />
+          <KpiCard icon="⚡" label="% Efficienza" value={pctTxt(d.total.eff)} bar={d.total.eff} kind="eff" hint="(# − = − 0,5·/) ÷ Tot" />
+          <KpiCard icon="🔥" label="Rendimento Clutch" value={clOk ? "Eff " + pctTxt(cl.c.eff) : "n/d"} bar={clOk ? cl.c.eff : undefined} kind="eff" tone={clOk ? undefined : "slate"} hint={clOk ? "vs normale " + pctTxt(cl.n.eff) + (clDelta !== null ? " (Δ " + sgn(clDelta) + ")" : "") + " · " + cl.c.tot + " tocchi" : "Pochi tocchi nei punti pesanti (" + (cl ? cl.c.tot : 0) + ", ne servono " + CLUTCH_MIN + ")"} />
+        </div>
+        <p className="mt-1 text-[11px] text-slate-500">Ball Retention (tocchi senza errore): {pctTxt(d.v.ret)} · Resilienza dopo un errore o un −: {pctTxt(d.v.res)}</p>
+      </section>
+
+      <section className="avoid-break">
+        <DosH>Rendimento per fondamentale</DosH>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] text-xs tabular-nums">
+            <thead className="text-slate-400">
+              <tr className="text-right"><th className="p-1 text-left">Fondam.</th><th className="p-1">Tot</th><th className="p-1 text-emerald-400">#</th><th className="p-1 text-sky-400">+</th><th className="p-1 text-amber-400">−</th><th className="p-1 text-violet-400">/</th><th className="p-1 text-rose-400">=</th><th className="p-1">% Pos</th><th className="p-1">% Eff</th><th className="p-1 text-left">Distribuzione</th></tr>
+            </thead>
+            <tbody>
+              {d.rows.map((s) => (
+                <tr key={s.skill} className={"border-t border-slate-800 text-right " + (s.tot === 0 ? "opacity-50" : "")}>
+                  <td className="p-1 text-left font-semibold">{s.skill}</td><td className="p-1">{s.tot}</td>
+                  <td className="p-1 text-emerald-400">{s["#"]}</td><td className="p-1 text-sky-400">{s["+"]}</td><td className="p-1 text-amber-400">{s["-"]}</td><td className="p-1 text-violet-400">{s["/"]}</td><td className="p-1 text-rose-400">{s["="]}</td>
+                  <td className="p-1">{pctTxt(s.pos)}</td><td className="p-1">{pctTxt(s.eff)}</td>
+                  <td className="w-28 p-1"><StackBar c={s} h="h-3" /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="mt-2 flex flex-wrap gap-3 text-[10px] text-slate-500">{DIST.map(([k, cls]) => (<span key={k} className="flex items-center gap-1"><i className={"inline-block h-2 w-2 rounded-full " + cls} />{k === "-" ? "−" : k}</span>))}</div>
+      </section>
+
+      {(d.setter || showAtt || showRecv) && (
+        <section className="space-y-3">
+          <DosH sub="Cosa guardare dipende dal tuo ruolo e dai dati taggati">Analisi {d.setter ? "della regia" : showAtt ? "d'attacco" : "di ricezione e difesa"}</DosH>
+
+          {d.setter && (
+            <div className="avoid-break rounded-xl border border-slate-800 p-3">
+              <h5 className="mb-1 text-sm font-bold">Distribuzione delle alzate</h5>
+              {d.sa.length === 0 ? <p className="text-sm text-slate-500">Nessuna alzata seguita da un attacco taggato: servono scambi chiusi con Alzata e Attacco.</p> : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[460px] text-xs tabular-nums">
+                    <thead className="text-slate-400"><tr className="text-right"><th className="p-1 text-left">Attaccante</th><th className="p-1">Palloni</th><th className="p-1">% alzate</th><th className="p-1">Punti #</th><th className="p-1">Conv. punto</th><th className="p-1">% Pos</th><th className="p-1">% Eff</th></tr></thead>
+                    <tbody>{d.sa.map((x) => (
+                      <tr key={x.a} className="border-t border-slate-800 text-right">
+                        <td className="p-1 text-left font-semibold">{keyLbl(x.a)}{d.roleMap[x.a] ? <span className="ml-1 text-[10px] font-normal text-slate-500">{d.roleMap[x.a]}</span> : null}</td>
+                        <td className="p-1">{x.tot}</td><td className="p-1">{pctTxt(pct(x.tot, d.saTot))}</td><td className="p-1 text-emerald-400">{x.c["#"]}</td><td className="p-1">{pctTxt(x.pts)}</td><td className="p-1">{pctTxt(x.pos)}</td><td className="p-1">{pctTxt(x.eff)}</td>
+                      </tr>))}</tbody>
+                  </table>
+                </div>
+              )}
+              <p className="mt-1 text-[11px] text-slate-500">La zona di partenza dell'alzata non viene registrata: la distribuzione è per attaccante. Conv. punto = % di palloni chiusi con # dall'attaccante.</p>
+            </div>
+          )}
+
+          {showAtt && (
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="avoid-break rounded-xl border border-slate-800 p-3">
+                <h5 className="mb-1 text-sm font-bold">Attacco: K1 (cambio palla) vs K2 (contrattacco)</h5>
+                {!d.phase || (k1.tot + k2.tot === 0) ? <p className="text-sm text-slate-500">Nessun attacco assegnato a una fase: chiudi gli scambi con Punto Noi / Avversari per attivare K1/K2.</p> : (
+                  <>
+                    <div className="grid grid-cols-2 gap-2 text-center">
+                      {[["K1 · cambio palla", k1], ["K2 · contrattacco", k2]].map(([l, c]) => (
+                        <div key={l} className="rounded-lg bg-slate-800 p-2">
+                          <div className="text-[11px] text-slate-400">{l}</div>
+                          <div className={"text-2xl font-black " + TONE[toneOf(c.eff, "eff")].text}>{pctTxt(c.eff)}</div>
+                          <div className="text-[10px] text-slate-400">Eff · Pos {pctTxt(c.pos)} · {c.tot} att. · # {c["#"]} · = {c["="]}</div>
+                          <div className="mt-1"><StackBar c={c} h="h-2" /></div>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="mt-2 text-xs text-slate-300">{phDiff === null ? "Pochi attacchi per un confronto affidabile (servono almeno 3 per fase)." : Math.abs(phDiff) < 10 ? "Rendimento simile nelle due fasi." : phDiff > 0 ? "Rendi meglio in K1 (cambio palla) che in K2 (contrattacco)." : "Rendi meglio in K2 (contrattacco) che in K1 (cambio palla)."}</p>
+                  </>
+                )}
+              </div>
+              <div className="avoid-break rounded-xl border border-slate-800 p-3">
+                <h5 className="mb-1 text-sm font-bold">Attacco in base all'alzata ricevuta</h5>
+                {!d.hasQual ? <p className="text-sm text-slate-500">Servono scambi chiusi con alzata e attacco taggati dallo stesso scambio.</p> : (
+                  <div className="grid grid-cols-2 gap-2 text-center">
+                    {[["Alzata buona (non −)", d.qual.good], ["Alzata difficile (−)", d.qual.hard]].map(([l, c]) => (
+                      <div key={l} className="rounded-lg bg-slate-800 p-2">
+                        <div className="text-[11px] text-slate-400">{l}</div>
+                        <div className={"text-2xl font-black " + TONE[toneOf(c.eff, "eff")].text}>{pctTxt(c.eff)}</div>
+                        <div className="text-[10px] text-slate-400">Eff · Pos {pctTxt(c.pos)} · {c.tot} att. · # {c["#"]} · = {c["="]}</div>
+                        <div className="mt-1"><StackBar c={c} h="h-2" /></div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {subAtt && subAtt.subType && <BreakTable title="Esiti per tipo di colpo" data={subAtt.subType} order={Object.keys(subAtt.subType)} />}
+              {subAtt && subAtt.blockers && <BreakTable title="Esiti contro il muro" data={subAtt.blockers} order={["0", "1", "2"]} labels={{ "0": "Senza muro", "1": "Muro a 1", "2": "Muro a 2" }} />}
+            </div>
+          )}
+
+          {showRecv && (
+            <div className="avoid-break rounded-xl border border-slate-800 p-3">
+              <h5 className="mb-2 text-sm font-bold">Ricezione e difesa</h5>
+              <div className="grid grid-cols-2 gap-2 text-center md:grid-cols-4">
+                <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Ricezione % Pos</div><div className="text-xl font-black">{pctTxt(d.byS.Ricezione.pos)}</div><div className="text-[10px] text-slate-400">{d.byS.Ricezione.tot} palloni</div></div>
+                <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Ricezione perfetta (#)</div><div className="text-xl font-black">{pctTxt(pct(d.byS.Ricezione["#"], d.byS.Ricezione.tot))}</div><div className="text-[10px] text-slate-400">{d.byS.Ricezione["#"]} su {d.byS.Ricezione.tot}</div></div>
+                <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Difesa % Pos</div><div className="text-xl font-black">{pctTxt(d.byS.Difesa.pos)}</div><div className="text-[10px] text-slate-400">{d.byS.Difesa.tot} palloni</div></div>
+                <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Ball Retention ric. + dif.</div><div className={"text-xl font-black " + TONE[toneOf(d.retRD, "ret")].text}>{pctTxt(d.retRD)}</div><div className="text-[10px] text-slate-400">{d.rdTot.tot} tocchi, {d.rdTot["="]} errori</div></div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      <section>
+        <DosH sub="Z1–Z6 come numerate sul campo, rete in alto. Intensità colore = quanti palloni.">Heatmap tattiche individuali</DosH>
+        <div className="grid gap-3 md:grid-cols-2">
+          {(p.role !== "Libero" || d.zOut.total > 0) && <ZoneHeatMap title="Attacco / Battuta · campo avversario" sub="Dove indirizzi i tuoi colpi (zona bersaglio)" agg={d.zOut} kind="out" />}
+          <div>
+            {showRecv && (
+              <div className="no-print mb-1 flex gap-1 text-xs">
+                {[["all", "Ricezione + Difesa"], ["Ricezione", "Solo ricezione"], ["Difesa", "Solo difesa"]].map(([k, l]) => (
+                  <button key={k} onClick={() => setRm(k)} className={"rounded-md px-2 py-1 " + (rm === k ? "bg-orange-500 font-semibold text-slate-950" : "bg-slate-800 text-slate-300 hover:bg-slate-700")}>{l}</button>
+                ))}
+              </div>
+            )}
+            <ZoneHeatMap title="Ricezione / Difesa · nostro campo" sub="Dove tocchi più palloni e con quale % Positività" agg={rdAgg} kind="recv" />
+          </div>
+        </div>
+        {(topOut || topRec) && (
+          <ul className="mt-2 space-y-0.5 text-xs text-slate-300">
+            {topOut && <li>🎯 Zona più usata in attacco/battuta: <b>{topOut.z}</b> ({topOut.c.tot} colpi, {topOut.c["#"]} punti, {topOut.c["="]} errori).</li>}
+            {topRec && <li>🛡️ Zona dove tocchi più palloni: <b>{topRec.z}</b> ({topRec.c.tot}, Pos {pctTxt(pct(topRec.c["#"] + topRec.c["+"], topRec.c.tot))}).</li>}
+            {weakRec && weakRec.pos < 55 && <li>⚠️ Zona da proteggere: <b>{weakRec.z}</b> (Pos {pctTxt(weakRec.pos)} su {weakRec.c.tot} palloni).</li>}
+          </ul>
+        )}
+      </section>
+
+      <section className="grid gap-3 md:grid-cols-2">
+        <div className="avoid-break rounded-xl border border-slate-800 p-3">
+          <DosH sub="Saldo ± degli scambi con te in campo, per rotazione">Rotazioni</DosH>
+          {d.bestRot ? <RotationBars rot={d.rot} best={d.bestRot} /> : <p className="text-sm text-slate-500">Nessuno scambio con rotazione registrata: chiudi gli scambi con Punto Noi / Avversari.</p>}
+          {d.bestRot && <p className="mt-2 text-xs text-slate-300">🔄 Miglior rotazione: <b className="text-emerald-400">P{d.bestRot.n}</b> ({sgn(d.bestRot.net)} in {d.bestRot.tot} scambi){d.worstRot && d.worstRot.net < 0 ? <> · più dura: <b className="text-rose-400">P{d.worstRot.n}</b> ({sgn(d.worstRot.net)})</> : null}.</p>}
+        </div>
+        <div className="avoid-break rounded-xl border border-slate-800 p-3">
+          <DosH sub="Delta On/Off: % scambi vinti insieme meno % senza l'altro (min. 3 scambi)">Chimica in campo</DosH>
+          {d.partners.length === 0 ? <p className="text-sm text-slate-500">Servono almeno 3 scambi con lo stesso compagno per un confronto.</p> : (
+            <ul className="space-y-1">
+              {(d.partners.length > 6 ? d.partners.slice(0, 4).concat(d.partners.slice(-2)) : d.partners).map((q, i) => (
+                <li key={q.other} className="flex items-center justify-between gap-2 rounded-lg bg-slate-800 px-2 py-1 text-xs">
+                  <span className="font-semibold">{i === 0 ? "🤝 " : ""}{keyLbl(q.other)}</span>
+                  <span className="flex items-center gap-2 tabular-nums text-slate-400">{q.n} scambi · saldo {sgn(q.net)} <DeltaPct d={q.delta} /></span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </section>
+
+      <section className="avoid-break">
+        <DosH sub="Le azioni che hai marcato con ⭐: toccando l'orario si apre il video sul momento esatto">⭐ Momenti chiave</DosH>
+        {d.stars.length === 0 ? <p className="text-sm text-slate-500">Nessuna azione con ⭐ in questo filtro. Premi S (o la stellina nel registro) mentre tagghi per segnare un momento chiave.</p> : (
+          <ul className="space-y-1.5">
+            {d.stars.map(({ a, score }) => {
+              const extra = detailBadges(a).map((b) => b.t).join(" · ");
+              return (
+                <li key={a.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-800 px-2 py-1.5 text-sm">
+                  <span className="rounded bg-slate-700 px-1.5 py-0.5 text-xs font-bold">Set {a.set || 1}</span>
+                  {score && <span className="rounded bg-slate-700 px-1.5 py-0.5 text-xs tabular-nums">{score}</span>}
+                  <span className="font-semibold">{a.skill}</span><b className={RESULT_TEXT[a.result]}>{a.result === "-" ? "−" : a.result}</b>
+                  {extra && <span className="text-xs text-slate-400">{extra}</span>}
+                  {a.rot ? <span className="text-xs text-slate-500">P{a.rot}</span> : null}
+                  <span className="ml-auto flex items-center gap-2">
+                    {videoId && a.time > 0
+                      ? <><a href={"https://youtu.be/" + videoId + "?t=" + Math.floor(a.time)} target="_blank" rel="noreferrer" className="font-mono text-sky-400 underline">▶ {fmt(a.time)}</a>{onClip && <button onClick={() => onClip(a.time)} className="no-print rounded bg-slate-700 px-1.5 py-0.5 text-xs hover:bg-slate-600">Vai nel player</button>}</>
+                      : <span className="text-xs text-slate-500">{a.time > 0 ? fmt(a.time) : "live"}</span>}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {videoId && allActs.length > 0 && (
+        <details className="no-print">
+          <summary className="cursor-pointer text-xs font-semibold text-slate-400">🎬 Tutte le azioni ({allActs.length}) · rivedi le clip</summary>
+          <div className="mt-2 flex max-h-32 flex-wrap gap-1 overflow-y-auto">
+            {allActs.slice().reverse().map((a) => (
+              <span key={a.id} className="inline-flex items-stretch">
+                <button onClick={() => onClip(a.time)} className={"flex items-center gap-1 bg-slate-800 px-2 py-1 text-xs hover:bg-slate-700 " + (onEdit ? "rounded-l-md" : "rounded-md")}>
+                  <Play className="h-3 w-3" /><span className="font-mono">{fmt(a.time)}</span> {a.skill}<b className={RESULT_TEXT[a.result]}>{a.result}</b>
+                </button>
+                {onEdit && <button onClick={() => onEdit(a)} className="rounded-r-md border-l border-slate-700 bg-slate-800 px-1.5 text-xs hover:bg-slate-700" aria-label="Modifica azione" title="Modifica azione">✏️</button>}
+              </span>
+            ))}
+          </div>
+        </details>
+      )}
+
+      <div className="no-print flex flex-col gap-2 sm:flex-row">
+        <button onClick={onPrint} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-orange-500 px-4 py-3 font-semibold text-slate-950 hover:bg-orange-400">🖨️ Esporta Pagella / Stampa PDF</button>
+        <button onClick={onCopy} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 font-semibold text-white hover:bg-emerald-500"><MessageCircle className="h-5 w-5" /> Copia Dossier per WhatsApp</button>
+        <button onClick={onLink} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-3 font-semibold text-white hover:bg-sky-500"><Link2 className="h-5 w-5" /> Copia Link Pagella Interattiva</button>
+      </div>
+    </article>
+  );
+}
+
+/* ---- Sezione Pagelle: filtri, legenda e dossier ---- */
+function PagelleDossier({ ps, roster, rallies, actions, reports, videoId, onClip, onEdit, onLink, onCopy }) {
+  const [sel, setSel] = useAn("dosSel", "all");
+  const [setNo, setSetNo] = useAn("dosSet", "all");
+  const [legendOpen, setLegendOpen] = useAn("dosLegend", true);
+  const rs = rallies || [], ac = actions || [];
+  const sets = React.useMemo(() => Array.from(new Set(rs.map((r) => r.set || 1).concat(ac.map((a) => a.set || 1)))).sort((a, b) => a - b), [rs, ac]);
+  const sNo = setNo === "all" || sets.includes(setNo) ? setNo : "all";
+  const ctx = React.useMemo(() => {
+    let kpi = null, adv = null;
+    try { kpi = computeKpi(rs, ac, sNo); } catch (e) { kpi = null; }
+    try { adv = computeAdvancedAnalytics([{ rallies: rs, actions: ac, roster: roster || [] }], sNo); } catch (e) { adv = null; }
+    return { rallies: rs, kpi: kpi || { rot: {}, pl: {} }, adv, scoreIdx: buildScoreIndex(rs) };
+  }, [rs, ac, roster, sNo]);
+  const list = React.useMemo(() => ps.map((p) => { let d = null; try { d = computeDossier(p, sNo, ctx); } catch (e) { d = null; } return { p, d }; }).filter((x) => x.d && (x.d.total.tot > 0 || x.d.v.n > 0)), [ps, sNo, ctx]);
+  const selOk = sel !== "all" && list.some((x) => x.p.key === sel);
+  const shown = selOk ? list.filter((x) => x.p.key === sel) : list;
+  const setLabel = sNo === "all" ? "Tutta la partita" : "Set " + sNo;
+  const chip = (on) => "rounded-lg px-3 py-2 text-sm font-semibold " + (on ? "bg-orange-500 text-slate-950" : "bg-slate-800 text-slate-300 hover:bg-slate-700");
+  return (
+    <div className="mt-4 space-y-4" id="dossier-area">
+      <div className="no-print flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-3">
+        <select value={selOk ? sel : "all"} onChange={(e) => setSel(e.target.value)} className="rounded-lg border border-slate-600 bg-slate-950 px-3 py-2 text-sm font-semibold text-slate-100" aria-label="Scegli giocatore">
+          <option value="all">Tutte le pagelle ({list.length})</option>
+          {list.map((x) => (<option key={x.p.key} value={x.p.key}>n.{x.p.number} {x.p.name}</option>))}
+        </select>
+        <div className="flex flex-wrap gap-1">
+          <button onClick={() => setSetNo("all")} className={chip(sNo === "all")}>Tutta la partita</button>
+          {sets.map((s) => (<button key={s} onClick={() => setSetNo(s)} className={chip(sNo === s)}>Set {s}</button>))}
+        </div>
+        <button onClick={() => printDossier(shown.map((x) => x.p.key), selOk ? shown[0].p.name : "Squadra")} disabled={!shown.length} className="ml-auto rounded-lg bg-orange-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-orange-400 disabled:opacity-40">🖨️ {selOk ? "Esporta questa pagella (PDF)" : "Esporta tutte le pagelle (PDF)"}</button>
+      </div>
+      <DossierLegend open={legendOpen} setOpen={setLegendOpen} />
+      {shown.length === 0 && <p className="p-6 text-center text-slate-400">Nessun dato per {setLabel.toLowerCase()}: scegli un altro set o aggiungi dei tag.</p>}
+      {shown.map(({ p, d }) => (
+        <PlayerDossier
+          key={p.key} p={p} d={d} report={reports ? reports[p.key] : null} videoId={videoId} setLabel={setLabel}
+          onClip={onClip} onEdit={onEdit} onLink={() => onLink(p)}
+          onCopy={() => onCopy(dossierWhatsApp(p, d, reports ? reports[p.key] : null, videoId, setLabel), "Dossier di " + p.name + " copiato: incollalo su WhatsApp.")}
+          onPrint={() => printDossier([p.key], p.name)}
+        />
+      ))}
+    </div>
   );
 }
 
@@ -3186,21 +3771,10 @@ function VolleyScout() {
         {ps.length === 0 ? (
           <p className="p-8 text-center text-slate-400">Nessun giocatore ha ancora azioni o scambi. Fai qualche tag e qui compariranno le pagelle.</p>
         ) : (
-          <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {ps.map((p) => (
-              <PlayerCard
-                key={p.key}
-                p={p}
-                report={reports[p.key]}
-                videoId={videoId}
-                onClip={jumpClip}
-                onEdit={startEdit}
-                onCopy={() => copyWithToast(whatsappText(p, reports[p.key], videoId), `Report di ${p.name} copiato: incollalo su WhatsApp.`)}
-                onLink={() => copyPlayerLink(p)}
-                kpi={kpiRow(p)}
-              />
-            ))}
-          </div>
+          <PagelleDossier
+            ps={ps} roster={roster} rallies={rallies} actions={actions} reports={reports} videoId={videoId}
+            onClip={jumpClip} onEdit={startEdit} onLink={copyPlayerLink} onCopy={(text, msg) => copyWithToast(text, msg)}
+          />
         )}
       </section>
       </>)}
