@@ -271,6 +271,51 @@ async function loadShortPayload(prefix, code) {
     return null;
   }
 }
+
+/* Dettaglio esteso per la vista giocatore: scambi (con formazione) + azioni con tutti i sub-tag, in forma compatta.
+   Gli indici dei giocatori puntano all'array p del payload. Mai la API key. */
+function packMatchExt(ps, rallies, actions) {
+  const idx = {}; ps.forEach((p, i) => { idx[p.key] = i; });
+  const C = [];
+  const R = (rallies || []).map((r) => {
+    let ci = -1;
+    if (r.cause) { ci = C.indexOf(r.cause); if (ci < 0) { C.push(r.cause); ci = C.length - 1; } }
+    return [r.id, r.set || 1, r.rot || 0, r.serving ? 1 : 0, r.won ? 1 : 0, (r.lineup || []).map((k) => idx[k]).filter((i) => i !== undefined), ci];
+  });
+  const A = [];
+  (actions || []).forEach((a) => {
+    const pi = idx[a.number + "|" + a.name];
+    if (pi === undefined) return;
+    const t = [pi, a.time || 0, SKILLS.indexOf(a.skill), a.result, a.aiFlag ? 1 : 0, a.set || 1, a.rot || 0, a.rallyId == null ? 0 : a.rallyId + 1,
+      a.subType || 0, a.blockers === undefined || a.blockers === null ? 0 : a.blockers + 1, a.targetZone || 0, a.zone || 0, a.ballType || 0];
+    while (t.length > 8 && t[t.length - 1] === 0) t.pop();
+    A.push(t);
+  });
+  return { R, C, A };
+}
+/* Inverso di packMatchExt. players: [{number,name,role}] nello stesso ordine. Tollera link vecchi/parziali (ritorna null). */
+function unpackExt(x, players) {
+  if (!x || typeof x !== "object" || !Array.isArray(x.A)) return null;
+  const keyAt = (i) => { const p = players[i]; return p ? p.number + "|" + p.name : null; };
+  const C = Array.isArray(x.C) ? x.C : [];
+  const rallies = (Array.isArray(x.R) ? x.R : []).filter((r) => Array.isArray(r)).map((r) => ({
+    id: r[0], set: Number(r[1]) || 1, rot: Number(r[2]) || undefined, serving: r[3] === 1, won: r[4] === 1,
+    lineup: (Array.isArray(r[5]) ? r[5] : []).map(keyAt).filter(Boolean), cause: typeof r[6] === "number" && r[6] >= 0 ? C[r[6]] : undefined,
+  }));
+  const actions = x.A.map((t, j) => {
+    const p = Array.isArray(t) ? players[t[0]] : null;
+    const skill = p ? SKILLS[t[2]] : null;
+    if (!p || !skill || !RES_KEYS.includes(t[3])) return null;
+    const a = { id: j, time: Math.max(0, Number(t[1]) || 0), number: p.number, name: p.name, role: p.role, skill, result: t[3], aiFlag: t[4] === 1, set: Number(t[5]) || 1, rot: Number(t[6]) || undefined, rallyId: t[7] ? t[7] - 1 : null };
+    if (typeof t[8] === "string" && t[8]) a.subType = t[8];
+    if (t[9]) a.blockers = Number(t[9]) - 1;
+    if (ZONES.includes(t[10])) a.targetZone = t[10];
+    if (ZONES.includes(t[11])) a.zone = t[11];
+    if (typeof t[12] === "string" && t[12]) a.ballType = t[12];
+    return a;
+  }).filter(Boolean);
+  return { rallies, actions, roster: players.map((p, i) => ({ id: i, number: p.number, name: p.name, role: p.role })) };
+}
 function parseReportObj(d) {
   if (!d || typeof d !== "object") return { error: true };
   const actions = (Array.isArray(d.a) ? d.a : [])
@@ -278,28 +323,34 @@ function parseReportObj(d) {
     .filter((a) => a.skill && RESULT_TEXT[a.result])
     .sort((a, b) => a.time - b.time);
   const vt = parseFloat(d.vt);
+  const me = { number: d.n, name: String(d.nm || "Giocatore"), role: String(d.r || "") };
+  let ext = null;
+  try { ext = unpackExt(d.x, [me]); } catch (e) { ext = null; }
   return {
-    number: d.n,
-    name: String(d.nm || "Giocatore"),
-    role: String(d.r || ""),
+    ...me,
     voto: isNaN(vt) ? null : vt,
     forza: String(d.f || ""),
     consiglio: String(d.c || ""),
     videoId: /^[\w-]{11}$/.test(d.vid || "") ? d.vid : null,
-    actions,
+    actions: ext && ext.actions.length ? ext.actions.slice().sort((a, b) => a.time - b.time) : actions,
+    ext,
   };
 }
 function parseMatchObj(d) {
   if (!d || !Array.isArray(d.p)) return { error: true };
   const vid = /^[\w-]{11}$/.test(d.vid || "") ? d.vid : null;
+  let ext = null;
+  try { ext = unpackExt(d.x, d.p.map((x) => ({ number: x.n, name: String(x.nm || "Giocatore"), role: String(x.r || "") }))); } catch (e) { ext = null; }
   return {
     players: d.p.map((x, i) => {
+      const own = ext ? ext.actions.filter((a) => a.number === x.n && a.name === String(x.nm || "Giocatore")).sort((a, b) => a.time - b.time) : null;
       const vt = parseFloat(x.vt), k = Array.isArray(x.k) ? x.k : [];
       return {
         id: i, number: x.n, name: String(x.nm || "Giocatore"), role: String(x.r || ""), voto: isNaN(vt) ? null : vt,
         forza: String(x.f || ""), consiglio: String(x.c || ""), videoId: vid,
         kpi: k.length ? { n: k[0], tpi: k[1], net: k[2], ret: k[3], pps: k[4], res: k[5], qr: k[6], conv: k[7], setter: k[8] === 1 } : null,
-        actions: (Array.isArray(x.a) ? x.a : []).map((y, j) => ({ id: j, time: Math.max(0, Number(y[0]) || 0), skill: SKILLS[y[1]], result: y[2] })).filter((a) => a.skill && RESULT_TEXT[a.result]).sort((a, b) => a.time - b.time),
+        actions: own || (Array.isArray(x.a) ? x.a : []).map((y, j) => ({ id: j, time: Math.max(0, Number(y[0]) || 0), skill: SKILLS[y[1]], result: y[2] })).filter((a) => a.skill && RESULT_TEXT[a.result]).sort((a, b) => a.time - b.time),
+        ext,
       };
     }),
   };
@@ -317,6 +368,7 @@ async function buildReportLink(p, r, videoId) {
     c: r ? r.consiglio : "",
     vid: videoId || "",
     a: p.actions.map((a) => [a.time, SKILLS.indexOf(a.skill), a.result]),
+    x: packMatchExt([p], [], p.actions),
   };
   const base = basePageUrl();
   const code = await saveShortPayload("rep", payload);
@@ -417,13 +469,14 @@ function fullStats(roster, stats, kpi) {
   return out.sort((a, b) => a.number - b.number);
 }
 
-async function buildMatchLink(ps, reports, kpiFn, videoId) {
+async function buildMatchLink(ps, reports, kpiFn, videoId, rallies, actions) {
   const payload = {
-    v: 2, vid: videoId || "",
+    v: 3, vid: videoId || "",
     p: ps.map((p) => {
       const r = reports[p.key], k = kpiFn(p);
-      return { n: p.number, nm: p.name, r: p.role, vt: r ? r.voto : null, f: r ? r.forza : "", c: r ? r.consiglio : "", k: [k.n, k.tpi, k.net, k.ret, k.pps, k.res, k.qr, k.conv, k.setter ? 1 : 0], a: p.actions.map((a) => [a.time, SKILLS.indexOf(a.skill), a.result]) };
+      return { n: p.number, nm: p.name, r: p.role, vt: r ? r.voto : null, f: r ? r.forza : "", c: r ? r.consiglio : "", k: [k.n, k.tpi, k.net, k.ret, k.pps, k.res, k.qr, k.conv, k.setter ? 1 : 0] };
     }),
+    x: packMatchExt(ps, rallies, actions),
   };
   const base = basePageUrl();
   const code = await saveShortPayload("mat", payload);
@@ -1127,11 +1180,11 @@ function computeDossier(p, setNo, ctx) {
 /* ---- Testo WhatsApp del dossier ---- */
 function dossierWhatsApp(p, d, report, videoId, setLabel) {
   const L = ["*📋 Pagella - " + p.name + " (n. " + p.number + ")*", p.role + " · " + setLabel];
-  if (report) L.push("Voto: *" + report.voto.toFixed(1) + "*", "✅ Punto di forza: " + report.forza, "🎯 Da migliorare: " + report.consiglio);
+  if (report) { if (typeof report.voto === "number") L.push("Voto: *" + report.voto.toFixed(1) + "*"); if (report.forza) L.push("✅ Punto di forza: " + report.forza); if (report.consiglio) L.push("🎯 Da migliorare: " + report.consiglio); }
   L.push("", "*Impatto*",
     "• Set giocati: " + (d.sets.length ? d.sets.join(", ") : "–") + " (" + d.v.n + " scambi)",
     "• Punti fatti: " + d.pts + " (Bat " + d.ptsBy.Battuta + " · Att " + d.ptsBy.Attacco + " · Muro " + d.ptsBy.Muro + ") · Errori (=): " + d.errs,
-    "• Saldo ±: " + sgn(d.net) + " · Ball Retention " + pctTxt(d.v.ret),
+    "• Saldo ± (punti − errori): " + sgn(d.pe) + (d.v.n > 0 ? " · squadra con te in campo " + sgn(d.net) : "") + " · Ball Retention " + pctTxt(d.v.ret),
     d.setter ? "• Regia: Qualità " + pctTxt(d.alz.pos) + " · Conv. su alzata " + pctTxt(d.v.conv) : "• TPI: " + pctTxt(d.v.tpi));
   if (d.clutch && d.clutch.c.tot >= CLUTCH_MIN) L.push("• Clutch: Eff " + pctTxt(d.clutch.c.eff) + " (normale " + pctTxt(d.clutch.n.eff) + ", " + d.clutch.c.tot + " tocchi)");
   L.push("", "*Per fondamentale*");
@@ -1199,12 +1252,21 @@ function StackBar({ c, h }) {
   );
 }
 
+const SKILL_HELP = {
+  Battuta: "Battuta · # ace (punto diretto) · + mette in difficoltà la ricezione avversaria · − facile da ricevere · / palla rimandata di là per merito avversario (non è un tuo errore) · = errore di battuta (fuori, rete).",
+  Ricezione: "Ricezione · # perfetta: l'alzatore ha tutte le opzioni · + buona · − difficile, poche opzioni · / palla imprendibile (merito avversario) · = ricezione persa: punto per gli avversari.",
+  Alzata: "Alzata · # perfetta, libera l'attaccante · + buona e costruttiva · − difficile da attaccare · / palla non giocabile (merito avversario) · = errore (doppia, palla in rete o fuori).",
+  Attacco: "Attacco · # punto diretto · + mette in difficoltà la difesa avversaria · − palla facile per gli avversari · / murata o difesa dagli avversari (merito loro, non è un errore gratuito) · = errore (fuori, rete, invasione).",
+  Muro: "Muro · # muro punto · + tocco che rallenta la palla e aiuta la difesa · − muro poco utile · / palla che passa o rimbalza fuori per merito avversario · = errore (tocco rete, invasione).",
+  Difesa: "Difesa · # perfetta: palla all'alzatore · + recupero buono · − recupero difficile ma tenuto vivo · / palla imprendibile (merito avversario) · = difesa fallita.",
+};
 function DosH({ children, sub }) {
   return (<div className="mb-2"><h4 className="text-sm font-bold uppercase tracking-wide text-orange-300">{children}</h4>{sub && <p className="text-[11px] text-slate-500">{sub}</p>}</div>);
 }
 
 /* Heatmap di campo Z1-Z6 (SVG responsive). kind: "out" (colpi/battute sul campo avversario) | "recv" (nostro campo) */
 function ZoneHeatMap({ title, sub, agg, kind }) {
+  const [selZ, setSelZ] = useState(null);
   const layout = ["Z4", "Z3", "Z2", "Z5", "Z6", "Z1"];
   const maxN = Math.max(1, ...ZONES.map((z) => (agg.z[z] ? agg.z[z].tot : 0)));
   return (
@@ -1218,8 +1280,8 @@ function ZoneHeatMap({ title, sub, agg, kind }) {
           const t = c ? c.tot / maxN : 0;
           const ring = kind === "recv" && c && c.tot >= 2 ? TONE[toneOf(d.pos, "pos")].hex : "#64748b";
           return (
-            <g key={z}>
-              <rect x={x} y={y} width="104" height="102" rx="10" style={{ fill: c ? heatHsl(t, 0.3 + 0.6 * t) : "rgba(100,116,139,0.14)", stroke: ring, strokeWidth: kind === "recv" && c && c.tot >= 2 ? 3 : 1 }} />
+            <g key={z} onClick={() => setSelZ(selZ === z ? null : z)} style={{ cursor: "pointer" }} role="button" aria-label={"Zona " + z}>
+              <rect x={x} y={y} width="104" height="102" rx="10" style={{ fill: c ? heatHsl(t, 0.3 + 0.6 * t) : "rgba(100,116,139,0.14)", stroke: selZ === z ? "#f8fafc" : ring, strokeWidth: selZ === z ? 4 : kind === "recv" && c && c.tot >= 2 ? 3 : 1 }} />
               <text x={x + 9} y={y + 17} className="heat-l" style={{ fontSize: 13, fontWeight: 700 }}>{z}</text>
               <text x={x + 52} y={y + 54} textAnchor="middle" className="heat-t" style={{ fontSize: 34 }}>{c ? c.tot : "–"}</text>
               {c && <text x={x + 52} y={y + 75} textAnchor="middle" className="heat-s" style={{ fontSize: 12, fontWeight: 600 }}>{kind === "recv" ? "Pos " + pctTxt(d.pos) : "# " + c["#"] + " punti"}</text>}
@@ -1229,6 +1291,9 @@ function ZoneHeatMap({ title, sub, agg, kind }) {
         })}
       </svg>
       <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500"><span>pochi</span><div className="h-2 flex-1 rounded-full" style={{ background: HEAT_GRADIENT }} /><span>tanti</span></div>
+      <p className={(selZ ? "" : "no-print ") + "mt-1 rounded-lg bg-slate-800 px-2 py-1.5 text-xs text-slate-300"}>
+        {!selZ ? "👆 Tocca una zona per vedere i dettagli." : !agg.z[selZ] ? selZ + ": nessun pallone registrato in questa zona." : (() => { const c = agg.z[selZ], d = derive(c); return selZ + ": " + c.tot + " " + (kind === "recv" ? "palloni" : "colpi") + " · # " + c["#"] + " · + " + c["+"] + " · − " + c["-"] + " · / " + c["/"] + " · = " + c["="] + " · Pos " + pctTxt(d.pos) + " · Eff " + pctTxt(d.eff); })()}
+      </p>
       {kind === "recv" && <p className="mt-1 text-[10px] text-slate-500">Bordo spesso: verde/azzurro = zona solida · giallo/rosso = zona da proteggere (min. 2 palloni).</p>}
       <p className="mt-1 text-[11px] text-slate-500">
         {agg.total === 0 ? "Nessuna azione di questo tipo nel filtro scelto." : "Dati zona disponibili per " + agg.tagged + " azioni su " + agg.total + (agg.tagged < agg.total ? " (le altre sono senza zona e non compaiono nella mappa)." : ".")}
@@ -1257,30 +1322,32 @@ function RotationBars({ rot, best }) {
 
 function DossierLegend({ open, setOpen }) {
   const sym = [
-    ["#", "text-emerald-400", "Punto / Perfetta", "Hai fatto punto (battuta, attacco, muro) oppure la tua ricezione, alzata o difesa è stata perfetta."],
-    ["+", "text-sky-400", "Positiva / Costruttiva", "Azione buona: la squadra può costruire bene l'attacco che segue."],
-    ["−", "text-amber-400", "Negativa (giocabile ma staccata)", "La palla resta in gioco, ma torna difficile e la squadra ha meno opzioni."],
-    ["/", "text-violet-400", "Slash: merito avversario / palla di là", "Attacco murato, palla che passa di là o gesto avversario imprendibile. Non è un tuo errore: pesa poco (−0,5)."],
+    ["#", "text-emerald-400", "Punto diretto / Perfetta", "Hai fatto punto (battuta, attacco, muro) oppure la tua alzata, ricezione o difesa è stata perfetta."],
+    ["+", "text-sky-400", "Positiva / Costruttiva", "Palla giocabile e costruttiva: la squadra può organizzare bene l'attacco che segue."],
+    ["−", "text-amber-400", "Negativa", "Palla tenuta viva ma staccata o difficile: la squadra ha meno opzioni."],
+    ["/", "text-violet-400", "Slash: merito avversario", "Palla rimandata di là senza attacco, murata o imprendibile. Non è un errore gratuito: pesa poco (−0,5)."],
     ["=", "text-rose-400", "Errore diretto", "Punto regalato all'avversario (fallo, palla fuori o in rete, ricezione persa). È la cosa che pesa di più (−1)."],
   ];
   const kpi = [
-    ["% Positività", "(# + +) ÷ Tot", "Quante volte hai fatto bene sul totale dei tuoi tocchi."],
-    ["% Efficienza", "(# − = − 0,5·/) ÷ Tot", "Come sopra, ma sottrae errori e slash: premia chi fa punto senza regalarne. Può anche essere negativa."],
-    ["Saldo ±", "scambi vinti − scambi persi", "Come è andata la squadra mentre eri in campo. Accanto vedi anche il bilancio personale: punti fatti meno errori."],
-    ["TPI (Total Performance Index)", "vinto +1 · perso per tuo = −1 · perso per tuo / −0,5", "Calcolato sugli scambi in cui tocchi palla, in %. Per il palleggiatore non c'è: si usa la Qualità Regia (% di alzate # e +)."],
-    ["Ball Retention", "(Tot − =) ÷ Tot", "Quanti tocchi tieni vivi senza errore diretto: più è alta, più sei affidabile."],
-    ["Fase K1 / K2", "K1 = cambio palla · K2 = contrattacco", "K1: l'azione nasce dalla ricezione della battuta avversaria. K2 (break point): nasce dopo la nostra battuta, con difesa e transizione."],
-    ["Clutch", "punti pesanti", "Quando una squadra è già almeno a 18 (13 al quinto set) e il distacco è di 3 punti o meno."],
+    ["% Positività", "(# + +) ÷ Tot", "Quante volte hai fatto # o + sul totale dei tuoi tocchi."],
+    ["% Efficienza", "(# − = − 0,5·/) ÷ Tot", "Il tuo rendimento netto tra punti fatti ed errori: premia chi fa punto senza regalarne. Può anche essere negativa."],
+    ["Saldo ±", "punti fatti − errori", "Punti diretti fatti (#) meno errori diretti commessi (=). Esempio: 5 punti e 2 errori = +3. Accanto vedi anche come è andata la squadra mentre eri in campo."],
+    ["TPI (Total Performance Index)", "vinto +1 · perso per tuo = −1 · perso per tuo / −0,5", "Voto sintetico del tuo impatto, calcolato sugli scambi in cui hai toccato palla. Per il palleggiatore non c'è: si usa la Qualità Regia (% di alzate # e +)."],
+    ["Ball Retention", "(Tot − =) ÷ Tot", "Quanti palloni hai giocato senza commettere errori: più è alta, più sei affidabile."],
+    ["K1 · Cambio Palla", "battono gli avversari", "Gli avversari battono e noi riceviamo: l'azione nasce dalla nostra ricezione."],
+    ["K2 · Contrattacco / Break Point", "battiamo noi", "Battiamo noi, difendiamo e contrattacchiamo: l'azione nasce da difesa e transizione."],
+    ["Clutch", "punti pesanti", "Come giochi nei finali di set: quando una squadra è già almeno a 18 (13 al quinto set) e il distacco è di 3 punti o meno."],
     ["Delta On/Off", "% vinti insieme − % vinti senza", "Quanto cambia la squadra quando giochi con un certo compagno rispetto a quando non siete in campo insieme."],
   ];
   return (
     <section data-dossier-legend="1" className="avoid-break rounded-xl border border-sky-900 bg-slate-900 p-4">
       <button onClick={() => setOpen(!open)} className="no-print flex w-full items-center justify-between text-left" aria-expanded={open}>
-        <span className="text-base font-bold text-sky-300">📖 Legenda: come leggere la tua pagella</span>
+        <span className="text-base font-bold text-sky-300">📖 Come leggere la tua pagella</span>
         <span className="text-xs text-slate-400">{open ? "Nascondi ▲" : "Mostra ▼"}</span>
       </button>
-      <h3 className="hidden text-base font-bold text-sky-300 print:block">📖 Legenda: come leggere la pagella</h3>
+      <h3 className="hidden text-base font-bold text-sky-300 print:block">📖 Come leggere la pagella</h3>
       <div className={(open ? "" : "hidden ") + "print:block mt-3 space-y-4"}>
+        <p className="text-sm text-slate-300">Qui trovi tutti i numeri raccolti su di te durante la partita. Ecco come leggerli, senza formule complicate: tocca una riga della tabella per una mini-spiegazione.</p>
         <div>
           <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">I simboli di ogni azione</p>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -1312,6 +1379,7 @@ function DossierLegend({ open, setOpen }) {
 /* ---- Dossier del singolo giocatore ---- */
 function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink, onCopy, onPrint }) {
   const [rm, setRm] = useState("all");
+  const [openSk, setOpenSk] = useState(null);
   const nAct = (s) => (d.byS[s] ? d.byS[s].tot : 0);
   const showAtt = !d.setter && p.role !== "Libero" && (nAct("Attacco") > 0 || (d.phase && d.phase.k1.tot + d.phase.k2.tot > 0));
   const showRecv = p.role === "Libero" || p.role === "Schiacciatore" || nAct("Ricezione") + nAct("Difesa") > 0;
@@ -1331,15 +1399,16 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
           <h3 className="text-xl font-bold leading-tight">{p.name}</h3>
           <p className="text-sm text-slate-400">{p.role} · {setLabel} · ⭐ {d.stars.length}</p>
         </div>
-        {report ? <div className={"rounded-xl px-4 py-2 text-3xl font-black leading-none " + gradeColor(report.voto)}>{report.voto.toFixed(1)}</div> : <div className="no-print rounded-xl border border-dashed border-slate-600 px-3 py-2 text-sm text-slate-400">Voto</div>}
+        {report && typeof report.voto === "number" ? <div className={"rounded-xl px-4 py-2 text-3xl font-black leading-none " + gradeColor(report.voto)}>{report.voto.toFixed(1)}</div> : <div className="no-print rounded-xl border border-dashed border-slate-600 px-3 py-2 text-sm text-slate-400">Voto</div>}
       </header>
 
-      {report && (
-        <div className="space-y-1 text-sm">
-          <p><span className="font-bold text-emerald-400">Punto di forza. </span>{report.forza}</p>
-          <p><span className="font-bold text-orange-300">Consiglio tecnico. </span>{report.consiglio}</p>
+      {report && (report.forza || report.consiglio) ? (
+        <div className="avoid-break space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">💬 Commento del Coach</p>
+          {report.forza ? <section className="rounded-xl border-l-4 border-emerald-500 bg-emerald-950/50 p-3 text-sm"><b className="text-emerald-300">Punto di forza. </b>{report.forza}</section> : null}
+          {report.consiglio ? <section className="rounded-xl border-l-4 border-orange-400 bg-orange-950/40 p-3 text-sm"><b className="text-orange-300">Consiglio tecnico. </b>{report.consiglio}</section> : null}
         </div>
-      )}
+      ) : null}
 
       <section className="avoid-break">
         <DosH>Impatto generale</DosH>
@@ -1347,7 +1416,7 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
           <KpiCard icon="🏐" label="Set giocati" value={d.sets.length ? d.sets.join(" · ") : "–"} tone="slate" hint={d.v.n + " scambi in campo"} />
           <KpiCard icon="🎯" label="Punti fatti (#)" value={d.pts} tone={d.pts > 0 ? "emerald" : "slate"} hint={"Battuta " + d.ptsBy.Battuta + " · Attacco " + d.ptsBy.Attacco + " · Muro " + d.ptsBy.Muro} />
           <KpiCard icon="⚠️" label="Errori (=)" value={d.errs} tone={d.errs === 0 ? "emerald" : d.errs <= 2 ? "amber" : "rose"} hint={d.errBySkill.length ? d.errBySkill.map((x) => x[0] + " " + x[1]).join(" · ") : "nessun errore diretto"} />
-          <KpiCard icon="⚖️" label="Saldo ± (squadra)" value={sgn(d.net)} tone={d.net > 0 ? "emerald" : d.net < 0 ? "rose" : "slate"} hint={"Personale: punti − errori = " + sgn(d.pe)} />
+          <KpiCard icon="⚖️" label="Saldo ± (punti − errori)" value={sgn(d.pe)} tone={d.pe > 0 ? "emerald" : d.pe < 0 ? "rose" : "slate"} hint={d.v.n > 0 ? "Squadra con te in campo: " + sgn(d.net) + " (" + d.v.n + " scambi)" : d.pts + " punti − " + d.errs + " errori"} />
           {d.setter
             ? <KpiCard icon="🧠" label="Qualità Regia" value={pctTxt(d.alz.pos)} bar={d.alz.pos} kind="pos" hint={"TPI N/A per il palleggiatore · " + d.alz.tot + " alzate · Conv. punti " + pctTxt(d.v.conv)} />
             : <KpiCard icon="📈" label="TPI" value={pctTxt(d.v.tpi)} bar={d.v.tpi} kind="tpi" hint="Indice sugli scambi in cui tocchi palla" />}
@@ -1367,12 +1436,15 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
             </thead>
             <tbody>
               {d.rows.map((s) => (
-                <tr key={s.skill} className={"border-t border-slate-800 text-right " + (s.tot === 0 ? "opacity-50" : "")}>
-                  <td className="p-1 text-left font-semibold">{s.skill}</td><td className="p-1">{s.tot}</td>
+                <React.Fragment key={s.skill}>
+                <tr onClick={() => setOpenSk(openSk === s.skill ? null : s.skill)} title={SKILL_HELP[s.skill]} className={"cursor-pointer border-t border-slate-800 text-right " + (s.tot === 0 ? "opacity-50" : "")}>
+                  <td className="p-1 text-left font-semibold">{openSk === s.skill ? "▾ " : "▸ "}{s.skill}</td><td className="p-1">{s.tot}</td>
                   <td className="p-1 text-emerald-400">{s["#"]}</td><td className="p-1 text-sky-400">{s["+"]}</td><td className="p-1 text-amber-400">{s["-"]}</td><td className="p-1 text-violet-400">{s["/"]}</td><td className="p-1 text-rose-400">{s["="]}</td>
                   <td className="p-1">{pctTxt(s.pos)}</td><td className="p-1">{pctTxt(s.eff)}</td>
                   <td className="w-28 p-1"><StackBar c={s} h="h-3" /></td>
                 </tr>
+                {openSk === s.skill && <tr><td colSpan={10} className="rounded bg-slate-800 p-2 text-left text-[11px] leading-snug text-slate-300">{SKILL_HELP[s.skill]}</td></tr>}
+                </React.Fragment>
               ))}
             </tbody>
           </table>
@@ -1387,7 +1459,7 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
           {d.setter && (
             <div className="avoid-break rounded-xl border border-slate-800 p-3">
               <h5 className="mb-1 text-sm font-bold">Distribuzione delle alzate</h5>
-              {d.sa.length === 0 ? <p className="text-sm text-slate-500">Nessuna alzata seguita da un attacco taggato: servono scambi chiusi con Alzata e Attacco.</p> : (
+              {d.sa.length === 0 ? <p className="text-sm text-slate-500">Nessuna alzata seguita da un attacco registrato nello stesso scambio.</p> : (
                 <div className="overflow-x-auto">
                   <table className="w-full min-w-[460px] text-xs tabular-nums">
                     <thead className="text-slate-400"><tr className="text-right"><th className="p-1 text-left">Attaccante</th><th className="p-1">Palloni</th><th className="p-1">% alzate</th><th className="p-1">Punti #</th><th className="p-1">Conv. punto</th><th className="p-1">% Pos</th><th className="p-1">% Eff</th></tr></thead>
@@ -1407,7 +1479,7 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
             <div className="grid gap-3 md:grid-cols-2">
               <div className="avoid-break rounded-xl border border-slate-800 p-3">
                 <h5 className="mb-1 text-sm font-bold">Attacco: K1 (cambio palla) vs K2 (contrattacco)</h5>
-                {!d.phase || (k1.tot + k2.tot === 0) ? <p className="text-sm text-slate-500">Nessun attacco assegnato a una fase: chiudi gli scambi con Punto Noi / Avversari per attivare K1/K2.</p> : (
+                {!d.phase || (k1.tot + k2.tot === 0) ? <p className="text-sm text-slate-500">Fase K1/K2 non disponibile: in questa partita gli scambi non sono stati chiusi durante lo scouting.</p> : (
                   <>
                     <div className="grid grid-cols-2 gap-2 text-center">
                       {[["K1 · cambio palla", k1], ["K2 · contrattacco", k2]].map(([l, c]) => (
@@ -1425,7 +1497,7 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
               </div>
               <div className="avoid-break rounded-xl border border-slate-800 p-3">
                 <h5 className="mb-1 text-sm font-bold">Attacco in base all'alzata ricevuta</h5>
-                {!d.hasQual ? <p className="text-sm text-slate-500">Servono scambi chiusi con alzata e attacco taggati dallo stesso scambio.</p> : (
+                {!d.hasQual ? <p className="text-sm text-slate-500">Dato non disponibile: servono alzata e attacco registrati nello stesso scambio.</p> : (
                   <div className="grid grid-cols-2 gap-2 text-center">
                     {[["Alzata buona (non −)", d.qual.good], ["Alzata difficile (−)", d.qual.hard]].map(([l, c]) => (
                       <div key={l} className="rounded-lg bg-slate-800 p-2">
@@ -1449,13 +1521,34 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
               <div className="grid grid-cols-2 gap-2 text-center md:grid-cols-4">
                 <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Ricezione % Pos</div><div className="text-xl font-black">{pctTxt(d.byS.Ricezione.pos)}</div><div className="text-[10px] text-slate-400">{d.byS.Ricezione.tot} palloni</div></div>
                 <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Ricezione perfetta (#)</div><div className="text-xl font-black">{pctTxt(pct(d.byS.Ricezione["#"], d.byS.Ricezione.tot))}</div><div className="text-[10px] text-slate-400">{d.byS.Ricezione["#"]} su {d.byS.Ricezione.tot}</div></div>
-                <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Difesa % Pos</div><div className="text-xl font-black">{pctTxt(d.byS.Difesa.pos)}</div><div className="text-[10px] text-slate-400">{d.byS.Difesa.tot} palloni</div></div>
+                <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Difesa % Pos</div><div className="text-xl font-black">{pctTxt(d.byS.Difesa.pos)}</div><div className="text-[10px] text-slate-400">{d.byS.Difesa.tot - d.byS.Difesa["="]} salvati su {d.byS.Difesa.tot}</div></div>
                 <div className="rounded-lg bg-slate-800 p-2"><div className="text-[11px] text-slate-400">Ball Retention ric. + dif.</div><div className={"text-xl font-black " + TONE[toneOf(d.retRD, "ret")].text}>{pctTxt(d.retRD)}</div><div className="text-[10px] text-slate-400">{d.rdTot.tot} tocchi, {d.rdTot["="]} errori</div></div>
               </div>
             </div>
           )}
         </section>
       )}
+
+      <section className="grid gap-3 md:grid-cols-2">
+        <div className="avoid-break rounded-xl border border-slate-800 p-3">
+          <DosH sub="Saldo ± della squadra (scambi vinti − persi) con te in campo, per rotazione">Rotazioni</DosH>
+          {d.bestRot ? <RotationBars rot={d.rot} best={d.bestRot} /> : <p className="text-sm text-slate-500">Nessuno scambio con rotazione registrata in questa partita.</p>}
+          {d.bestRot && <p className="mt-2 text-xs text-slate-300">🔄 Miglior rotazione: <b className="text-emerald-400">P{d.bestRot.n}</b> ({sgn(d.bestRot.net)} in {d.bestRot.tot} scambi){d.worstRot && d.worstRot.net < 0 ? <> · più dura: <b className="text-rose-400">P{d.worstRot.n}</b> ({sgn(d.worstRot.net)})</> : null}.</p>}
+        </div>
+        <div className="avoid-break rounded-xl border border-slate-800 p-3">
+          <DosH sub="Delta On/Off: % scambi vinti insieme meno % senza l'altro (min. 3 scambi)">Chimica in campo</DosH>
+          {d.partners.length === 0 ? <p className="text-sm text-slate-500">Servono almeno 3 scambi con lo stesso compagno per un confronto.</p> : (
+            <ul className="space-y-1">
+              {(d.partners.length > 6 ? d.partners.slice(0, 4).concat(d.partners.slice(-2)) : d.partners).map((q, i) => (
+                <li key={q.other} className="flex items-center justify-between gap-2 rounded-lg bg-slate-800 px-2 py-1 text-xs">
+                  <span className="font-semibold">{i === 0 ? "🤝 " : ""}{keyLbl(q.other)}</span>
+                  <span className="flex items-center gap-2 tabular-nums text-slate-400">{q.n} scambi · saldo {sgn(q.net)} <DeltaPct d={q.delta} /></span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </section>
 
       <section>
         <DosH sub="Z1–Z6 come numerate sul campo, rete in alto. Intensità colore = quanti palloni.">Heatmap tattiche individuali</DosH>
@@ -1481,30 +1574,9 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
         )}
       </section>
 
-      <section className="grid gap-3 md:grid-cols-2">
-        <div className="avoid-break rounded-xl border border-slate-800 p-3">
-          <DosH sub="Saldo ± degli scambi con te in campo, per rotazione">Rotazioni</DosH>
-          {d.bestRot ? <RotationBars rot={d.rot} best={d.bestRot} /> : <p className="text-sm text-slate-500">Nessuno scambio con rotazione registrata: chiudi gli scambi con Punto Noi / Avversari.</p>}
-          {d.bestRot && <p className="mt-2 text-xs text-slate-300">🔄 Miglior rotazione: <b className="text-emerald-400">P{d.bestRot.n}</b> ({sgn(d.bestRot.net)} in {d.bestRot.tot} scambi){d.worstRot && d.worstRot.net < 0 ? <> · più dura: <b className="text-rose-400">P{d.worstRot.n}</b> ({sgn(d.worstRot.net)})</> : null}.</p>}
-        </div>
-        <div className="avoid-break rounded-xl border border-slate-800 p-3">
-          <DosH sub="Delta On/Off: % scambi vinti insieme meno % senza l'altro (min. 3 scambi)">Chimica in campo</DosH>
-          {d.partners.length === 0 ? <p className="text-sm text-slate-500">Servono almeno 3 scambi con lo stesso compagno per un confronto.</p> : (
-            <ul className="space-y-1">
-              {(d.partners.length > 6 ? d.partners.slice(0, 4).concat(d.partners.slice(-2)) : d.partners).map((q, i) => (
-                <li key={q.other} className="flex items-center justify-between gap-2 rounded-lg bg-slate-800 px-2 py-1 text-xs">
-                  <span className="font-semibold">{i === 0 ? "🤝 " : ""}{keyLbl(q.other)}</span>
-                  <span className="flex items-center gap-2 tabular-nums text-slate-400">{q.n} scambi · saldo {sgn(q.net)} <DeltaPct d={q.delta} /></span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </section>
-
       <section className="avoid-break">
         <DosH sub="Le azioni che hai marcato con ⭐: toccando l'orario si apre il video sul momento esatto">⭐ Momenti chiave</DosH>
-        {d.stars.length === 0 ? <p className="text-sm text-slate-500">Nessuna azione con ⭐ in questo filtro. Premi S (o la stellina nel registro) mentre tagghi per segnare un momento chiave.</p> : (
+        {d.stars.length === 0 ? <p className="text-sm text-slate-500">Nessuna azione con ⭐ in questo filtro: il coach non ha segnato momenti chiave qui.</p> : (
           <ul className="space-y-1.5">
             {d.stars.map(({ a, score }) => {
               const extra = detailBadges(a).map((b) => b.t).join(" · ");
@@ -1546,7 +1618,7 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
       <div className="no-print flex flex-col gap-2 sm:flex-row">
         <button onClick={onPrint} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-orange-500 px-4 py-3 font-semibold text-slate-950 hover:bg-orange-400">🖨️ Esporta Pagella / Stampa PDF</button>
         <button onClick={onCopy} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 font-semibold text-white hover:bg-emerald-500"><MessageCircle className="h-5 w-5" /> Copia Dossier per WhatsApp</button>
-        <button onClick={onLink} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-3 font-semibold text-white hover:bg-sky-500"><Link2 className="h-5 w-5" /> Copia Link Pagella Interattiva</button>
+        {onLink && <button onClick={onLink} className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-3 font-semibold text-white hover:bg-sky-500"><Link2 className="h-5 w-5" /> Copia Link Pagella Interattiva</button>}
       </div>
     </article>
   );
@@ -1569,27 +1641,29 @@ function PagelleDossier({ ps, roster, rallies, actions, reports, videoId, onClip
   const list = React.useMemo(() => ps.map((p) => { let d = null; try { d = computeDossier(p, sNo, ctx); } catch (e) { d = null; } return { p, d }; }).filter((x) => x.d && (x.d.total.tot > 0 || x.d.v.n > 0)), [ps, sNo, ctx]);
   const selOk = sel !== "all" && list.some((x) => x.p.key === sel);
   const shown = selOk ? list.filter((x) => x.p.key === sel) : list;
+  const one = selOk || list.length === 1;
   const setLabel = sNo === "all" ? "Tutta la partita" : "Set " + sNo;
   const chip = (on) => "rounded-lg px-3 py-2 text-sm font-semibold " + (on ? "bg-orange-500 text-slate-950" : "bg-slate-800 text-slate-300 hover:bg-slate-700");
   return (
     <div className="mt-4 space-y-4" id="dossier-area">
+      {list.length === 1 && <DossierLegend open={legendOpen} setOpen={setLegendOpen} />}
       <div className="no-print flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-3">
-        <select value={selOk ? sel : "all"} onChange={(e) => setSel(e.target.value)} className="rounded-lg border border-slate-600 bg-slate-950 px-3 py-2 text-sm font-semibold text-slate-100" aria-label="Scegli giocatore">
+        {list.length > 1 && <select value={selOk ? sel : "all"} onChange={(e) => setSel(e.target.value)} className="rounded-lg border border-slate-600 bg-slate-950 px-3 py-2 text-sm font-semibold text-slate-100" aria-label="Scegli giocatore">
           <option value="all">Tutte le pagelle ({list.length})</option>
           {list.map((x) => (<option key={x.p.key} value={x.p.key}>n.{x.p.number} {x.p.name}</option>))}
-        </select>
+        </select>}
         <div className="flex flex-wrap gap-1">
           <button onClick={() => setSetNo("all")} className={chip(sNo === "all")}>Tutta la partita</button>
           {sets.map((s) => (<button key={s} onClick={() => setSetNo(s)} className={chip(sNo === s)}>Set {s}</button>))}
         </div>
-        <button onClick={() => printDossier(shown.map((x) => x.p.key), selOk ? shown[0].p.name : "Squadra")} disabled={!shown.length} className="ml-auto rounded-lg bg-orange-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-orange-400 disabled:opacity-40">🖨️ {selOk ? "Esporta questa pagella (PDF)" : "Esporta tutte le pagelle (PDF)"}</button>
+        <button onClick={() => printDossier(shown.map((x) => x.p.key), one && shown.length ? shown[0].p.name : "Squadra")} disabled={!shown.length} className="ml-auto rounded-lg bg-orange-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-orange-400 disabled:opacity-40">🖨️ {one ? "Esporta la pagella (PDF)" : "Esporta tutte le pagelle (PDF)"}</button>
       </div>
-      <DossierLegend open={legendOpen} setOpen={setLegendOpen} />
+      {list.length !== 1 && <DossierLegend open={legendOpen} setOpen={setLegendOpen} />}
       {shown.length === 0 && <p className="p-6 text-center text-slate-400">Nessun dato per {setLabel.toLowerCase()}: scegli un altro set o aggiungi dei tag.</p>}
       {shown.map(({ p, d }) => (
         <PlayerDossier
           key={p.key} p={p} d={d} report={reports ? reports[p.key] : null} videoId={videoId} setLabel={setLabel}
-          onClip={onClip} onEdit={onEdit} onLink={() => onLink(p)}
+          onClip={onClip} onEdit={onEdit} onLink={onLink ? () => onLink(p) : null}
           onCopy={() => onCopy(dossierWhatsApp(p, d, reports ? reports[p.key] : null, videoId, setLabel), "Dossier di " + p.name + " copiato: incollalo su WhatsApp.")}
           onPrint={() => printDossier([p.key], p.name)}
         />
@@ -3057,7 +3131,7 @@ function VolleyScout() {
   };
   const copyMatchLink = async () => {
     showToast("Generazione link corto squadra…", 1500);
-    const link = await buildMatchLink(ps, reports, kpiRow, videoId);
+    const link = await buildMatchLink(ps, reports, kpiRow, videoId, rallies, actions);
     if (window.location.protocol === "file:") copyWithToast(link, "Link copiato, ma questo file è locale: pubblica index.html online perché la squadra possa aprirlo.", 5000);
     else copyWithToast(link, "Link corto partita per la squadra copiato!");
   };
@@ -3845,23 +3919,71 @@ function ReportError() {
   );
 }
 
+const DEFAULT_ATHLETE_TAB = "clips"; /* "clips" = Le tue clip · "pagella" = Pagella & analisi */
+
+/* Sezione 2: pagella completa. Usa il dettaglio esteso del link (ext); i link vecchi ricadono sulle card semplici. */
+function AthletePagella({ data, onClip, onToast }) {
+  const { number, name, role, voto, forza, consiglio, videoId, ext } = data;
+  const key = number + "|" + name;
+  const model = React.useMemo(() => {
+    if (!ext) return null;
+    try {
+      const kpi = computeKpi(ext.rallies, ext.actions, "all");
+      const stats = fullStats(ext.roster, computeStats(ext.actions, "all"), kpi);
+      let p = stats.find((s) => s.key === key);
+      if (!p) p = { key, number, name, role, rid: null, raw: {}, skills: [], actions: [], total: derive(emptyCounts()) };
+      return { p };
+    } catch (e) { return null; }
+  }, [data]);
+  if (!model) return null;
+  const report = typeof voto === "number" || forza || consiglio ? { voto: typeof voto === "number" ? voto : null, forza: forza || "", consiglio: consiglio || "" } : null;
+  return (
+    <PagelleDossier
+      ps={[model.p]} roster={ext.roster} rallies={ext.rallies} actions={ext.actions} reports={{ [key]: report }} videoId={videoId}
+      onClip={onClip} onEdit={null} onLink={null}
+      onCopy={async (text, msg) => { const ok = await copyText(text); onToast(ok ? msg : "Copia non riuscita: seleziona e copia a mano."); }}
+    />
+  );
+}
+
 function AthleteView({ data, onSwitch }) {
-  const { number, name, role, voto, forza, consiglio, videoId, actions, kpi } = data;
+  const { number, name, role, voto, forza, consiglio, videoId, actions, kpi, ext } = data;
+  const [tab, setTab] = useState(DEFAULT_ATHLETE_TAB);
   const [filter, setFilter] = useState("all");
+  const [skillF, setSkillF] = useState("all");
   const [activeId, setActiveId] = useState(null);
   const [clipStart, setClipStart] = useState(0);
   const [clipPlayNonce, setClipPlayNonce] = useState(0);
+  const [toast, setToast] = useState("");
 
   const stat = computeStats(actions.map((a) => ({ ...a, number, name, role })))[0];
-  const visible = filter === "all" ? actions : actions.filter((a) => a.result === filter);
-  const countOf = (k) => (k === "all" ? actions.length : actions.filter((a) => a.result === k).length);
+  const scoreIdx = React.useMemo(() => buildScoreIndex(ext ? ext.rallies : []), [ext]);
+  const resOk = (k, a) => (k === "all" ? true : k === "star" ? !!a.aiFlag : a.result === k);
+  const skillOk = (a) => skillF === "all" || a.skill === skillF;
+  const visible = actions.filter((a) => skillOk(a) && resOk(filter, a));
+  const countOf = (k) => actions.filter((a) => skillOk(a) && resOk(k, a)).length;
+  const nStar = actions.filter((a) => a.aiFlag).length;
+  const chips = FILTERS.concat(nStar > 0 || ext ? [{ key: "star", label: "⭐ Giocate chiave" }] : []);
+  const skillsPresent = SKILLS.filter((s) => actions.some((a) => a.skill === s));
 
   useEffect(() => { document.title = "Pagella " + name + " - VolleyScout"; }, [name]);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 2500); return () => clearTimeout(t); }, [toast]);
 
   const playClip = (a) => {
     setActiveId(a.id);
     setClipStart(Math.max(0, Math.floor(a.time || 0)));
     setClipPlayNonce((n) => n + 1);
+  };
+  const playAt = (t) => {
+    setTab("clips"); setActiveId(null);
+    setClipStart(Math.max(0, Math.floor(t || 0)));
+    setClipPlayNonce((n) => n + 1);
+    window.scrollTo(0, 0);
+  };
+  const goTab = (t) => {
+    if (t === tab) return;
+    setTab(t); setClipPlayNonce(0); /* ferma il video quando si cambia sezione */
+    window.scrollTo(0, 0);
   };
 
   const embedSrc = videoId
@@ -3869,12 +3991,13 @@ function AthleteView({ data, onSwitch }) {
     : "";
 
   const hasGrade = typeof voto === "number";
+  const accent = (a) => (a.aiFlag ? "border-amber-400 bg-amber-950/30" : a.result === "#" ? "border-emerald-700 bg-slate-900" : a.result === "=" ? "border-rose-800 bg-slate-900" : "border-slate-800 bg-slate-900");
 
   return (
     <div className="min-h-screen bg-slate-950 pb-10 text-slate-100">
       <div className="mx-auto max-w-2xl">
         {/* Intestazione atleta */}
-        <header className="border-b border-slate-800 bg-slate-900 px-4 pb-5 pt-5">
+        <header className="no-print border-b border-slate-800 bg-slate-900 px-4 pb-5 pt-5">
           <div className="flex items-center justify-between gap-2">
             <p className="flex items-center gap-2 text-sm font-semibold text-orange-400">
               <Film className="h-4 w-4" /> Pagella della partita
@@ -3894,7 +4017,22 @@ function AthleteView({ data, onSwitch }) {
           </div>
         </header>
 
+        {/* Navigazione tra le due sezioni */}
+        <nav className="no-print sticky top-0 z-30 flex gap-2 border-b border-slate-800 bg-slate-950/95 px-3 py-2 backdrop-blur" style={{ height: 56 }} aria-label="Sezioni">
+          {[["clips", "🎬 Le tue clip", actions.length], ["pagella", "📋 Pagella & analisi", null]].map(([k, l, n]) => (
+            <button key={k} onClick={() => goTab(k)} aria-current={tab === k ? "page" : undefined}
+              className={`flex-1 rounded-xl px-2 text-sm font-bold ${tab === k ? "bg-orange-500 text-slate-950" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}>
+              {l}{n !== null ? ` (${n})` : ""}
+            </button>
+          ))}
+        </nav>
+
         <main className="space-y-4 p-4">
+          {tab === "pagella" && (
+            <>
+              {ext ? <AthletePagella data={data} onClip={playAt} onToast={setToast} /> : (
+                <>
+                  <p className="no-print rounded-xl border border-sky-900 bg-sky-950/40 p-3 text-xs text-sky-200">Questo link arriva da una versione precedente e contiene solo i dati base. Chiedi al coach di rigenerarlo per vedere l'analisi completa (zone, rotazioni, K1/K2).</p>
           {/* Commenti AI */}
           {forza && (
             <section className="rounded-xl border-l-4 border-emerald-500 bg-emerald-950/50 p-4">
@@ -3960,11 +4098,16 @@ function AthleteView({ data, onSwitch }) {
             )}
           </section>
 
-          {/* Video e clip */}
+                </>
+              )}
+            </>
+          )}
+
+          {tab === "clips" && (
           <section>
             <h2 className="mb-2 text-lg font-bold">Rivedi le tue azioni</h2>
             {videoId ? (
-              <div className="sticky top-0 z-20 -mx-4 bg-black sm:mx-0 sm:overflow-hidden sm:rounded-xl">
+              <div className="sticky z-20 -mx-4 bg-black sm:mx-0 sm:overflow-hidden sm:rounded-xl" style={{ top: 56 }}>
                 <div className="relative aspect-video">
                   <iframe
                     key={`${videoId}-${clipStart}-${clipPlayNonce}`}
@@ -3987,8 +4130,25 @@ function AthleteView({ data, onSwitch }) {
               <p className="rounded-xl bg-slate-900 p-4 text-slate-400">Per questa partita non è collegato nessun video. Qui sotto trovi comunque l'elenco delle tue azioni.</p>
             )}
 
+            {/* Riepilogo: giocate chiave, punti, errori (toccando si filtra) */}
+            <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+              {[["star", "⭐", "Giocate chiave", actions.filter((a) => a.aiFlag).length, "text-amber-300"], ["#", "#", "Punti", actions.filter((a) => a.result === "#").length, "text-emerald-400"], ["=", "=", "Errori", actions.filter((a) => a.result === "=").length, "text-rose-400"]].map(([k, ic, l, n, c]) => (
+                <button key={k} onClick={() => setFilter(filter === k ? "all" : k)} className={`rounded-xl border p-2 ${filter === k ? "border-orange-400 bg-slate-800" : "border-slate-800 bg-slate-900"}`}>
+                  <div className={`text-2xl font-black ${c}`}>{ic} {n}</div><div className="text-xs text-slate-400">{l}</div>
+                </button>
+              ))}
+            </div>
+
+            {/* Filtri: fondamentale + esito */}
             <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
-              {FILTERS.map((f) => (
+              {["all"].concat(skillsPresent).map((s) => (
+                <button key={s} onClick={() => setSkillF(s)} className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-semibold ${skillF === s ? "bg-sky-500 text-slate-950" : "bg-slate-800 text-slate-200"}`}>
+                  {s === "all" ? "Tutti i fondamentali" : s}
+                </button>
+              ))}
+            </div>
+            <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
+              {chips.map((f) => (
                 <button
                   key={f.key}
                   onClick={() => setFilter(f.key)}
@@ -4001,36 +4161,44 @@ function AthleteView({ data, onSwitch }) {
 
             <ul className="mt-3 space-y-2">
               {visible.length === 0 && <li className="rounded-lg bg-slate-900 p-4 text-center text-slate-400">Nessuna clip in questa categoria.</li>}
-              {visible.map((a) => (
-                <li key={a.id} className="flex items-stretch gap-2">
-                  <button
-                    onClick={() => playClip(a)}
-                    disabled={!videoId}
-                    className={`flex min-h-[52px] flex-1 items-center gap-3 rounded-xl border px-3 py-2 text-left disabled:opacity-60 ${activeId === a.id ? "border-orange-400 bg-slate-800" : "border-slate-800 bg-slate-900 hover:bg-slate-800"}`}
-                  >
-                    <Play className="h-4 w-4 shrink-0 text-orange-400" />
-                    <span className="font-mono text-base tabular-nums text-orange-300">{fmt(a.time)}</span>
-                    <span className="flex-1 font-semibold">{a.skill}</span>
-                    <span className={`flex h-8 w-8 items-center justify-center rounded-lg text-lg font-black ${RESULT_BADGE[a.result]}`}>{a.result}</span>
-                  </button>
-                  {videoId && (
-                    <a
-                      href={`https://youtu.be/${videoId}?t=${Math.floor(a.time)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="Apri direttamente su YouTube"
-                      className="flex items-center justify-center rounded-xl border border-slate-800 bg-slate-900 px-3 text-xs font-bold text-slate-300 hover:border-orange-400 hover:text-orange-300"
+              {visible.map((a) => {
+                const sc = ext ? actionScore(scoreIdx, a) : "";
+                let det = "";
+                try { det = detailBadges(a).map((x) => x.t).join(" · "); } catch (e) { det = ""; }
+                const sub = [ext && a.set ? "Set " + a.set : "", sc, det].filter(Boolean).join(" · ");
+                return (
+                  <li key={a.id} className="flex items-stretch gap-2">
+                    <button
+                      onClick={() => playClip(a)}
+                      disabled={!videoId}
+                      className={`flex min-h-[52px] flex-1 items-center gap-3 rounded-xl border px-3 py-2 text-left disabled:opacity-60 ${activeId === a.id ? "border-orange-400 bg-slate-800" : accent(a)}`}
                     >
-                      YT ↗
-                    </a>
-                  )}
-                </li>
-              ))}
+                      <Play className="h-4 w-4 shrink-0 text-orange-400" />
+                      <span className="font-mono text-base tabular-nums text-orange-300">{fmt(a.time)}</span>
+                      <span className="min-w-0 flex-1"><span className="block font-semibold">{a.aiFlag ? "⭐ " : ""}{a.skill}</span>{sub && <span className="block truncate text-[11px] text-slate-400">{sub}</span>}</span>
+                      <span className={`flex h-8 w-8 items-center justify-center rounded-lg text-lg font-black ${RESULT_BADGE[a.result]}`}>{a.result}</span>
+                    </button>
+                    {videoId && (
+                      <a
+                        href={`https://youtu.be/${videoId}?t=${Math.floor(a.time)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Apri direttamente su YouTube"
+                        className="flex items-center justify-center rounded-xl border border-slate-800 bg-slate-900 px-3 text-xs font-bold text-slate-300 hover:border-orange-400 hover:text-orange-300"
+                      >
+                        YT ↗
+                      </a>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
             {videoId && <p className="mt-2 text-xs text-slate-500">Ogni clip parte 3 secondi prima dell'azione.</p>}
           </section>
+          )}
         </main>
       </div>
+      {toast && <div className="no-print fixed inset-x-4 bottom-6 z-50 mx-auto max-w-md rounded-xl bg-slate-100 px-4 py-3 text-center text-sm font-semibold text-slate-900 shadow-lg">{toast}</div>}
     </div>
   );
 }
