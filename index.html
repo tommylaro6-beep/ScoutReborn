@@ -140,9 +140,14 @@ const SUB_SPEC = {
     { k: "ballType", l: "Tipo palla", c: "orange", opts: ["Attacco forte", "Pallonetto / Piazzata"] },
   ],
 };
+/* Tocco dell'alzata: campo facoltativo `setType` ("bagher") presente solo su azioni Alzata.
+   Se manca (partite vecchie, palleggio normale) l'alzata si considera in PALLEGGIO. */
+const isBagher = (a) => !!a && a.skill === "Alzata" && a.setType === "bagher";
+
 /* Badge discreti per il Registro azioni (le vecchie azioni senza sub-tag non ne hanno) */
 function detailBadges(a) {
   const b = [];
+  if (isBagher(a)) b.push({ t: "🤲 Bagher", c: "bg-amber-500/20 text-amber-300" });
   if (a.subType) b.push({ t: a.subType, c: "bg-orange-500/20 text-orange-300" });
   if (a.blockers !== undefined && a.blockers !== null) b.push({ t: a.blockers === 0 ? "Senza muro" : "Muro a " + a.blockers, c: "bg-violet-500/20 text-violet-300" });
   if (a.ballType) b.push({ t: a.ballType, c: "bg-orange-500/20 text-orange-300" });
@@ -287,7 +292,7 @@ function packMatchExt(ps, rallies, actions) {
     const pi = idx[a.number + "|" + a.name];
     if (pi === undefined) return;
     const t = [pi, a.time || 0, SKILLS.indexOf(a.skill), a.result, a.aiFlag ? 1 : 0, a.set || 1, a.rot || 0, a.rallyId == null ? 0 : a.rallyId + 1,
-      a.subType || 0, a.blockers === undefined || a.blockers === null ? 0 : a.blockers + 1, a.targetZone || 0, a.zone || 0, a.ballType || 0];
+      a.subType || 0, a.blockers === undefined || a.blockers === null ? 0 : a.blockers + 1, a.targetZone || 0, a.zone || 0, a.ballType || 0, isBagher(a) ? 1 : 0];
     while (t.length > 8 && t[t.length - 1] === 0) t.pop();
     A.push(t);
   });
@@ -312,6 +317,7 @@ function unpackExt(x, players) {
     if (ZONES.includes(t[10])) a.targetZone = t[10];
     if (ZONES.includes(t[11])) a.zone = t[11];
     if (typeof t[12] === "string" && t[12]) a.ballType = t[12];
+    if (t[13] === 1 && skill === "Alzata") a.setType = "bagher";
     return a;
   }).filter(Boolean);
   return { rallies, actions, roster: players.map((p, i) => ({ id: i, number: p.number, name: p.name, role: p.role })) };
@@ -729,13 +735,67 @@ function computeSynergies(sources, setNo) {
 }
 const keyLbl = (k) => { const i = k.indexOf("|"); return k.slice(0, i) + " " + k.slice(i + 1); };
 
+/* ================= ALZATE: PALLEGGIO vs BAGHER ================= */
+/* Per ogni alzatore: esiti del PRIMO attacco registrato dopo ciascuna sua alzata (stesso scambio), separati per tocco.
+   Funzione pura: tollera azioni vecchie (senza setType = palleggio) e partite senza scambi chiusi (nessun attacco collegato). */
+function computeSetTypeStats(sources, setNo) {
+  const out = {};
+  const slot = (k) => out[k] || (out[k] = { bagher: emptyCounts(), palleggio: emptyCounts() });
+  (sources || []).forEach((src) => {
+    const byR = {};
+    (src.actions || []).forEach((a) => {
+      if (!inSet(a, setNo) || a.rallyId == null) return;
+      (byR[a.rallyId] = byR[a.rallyId] || []).push(a);
+    });
+    Object.keys(byR).forEach((id) => {
+      const ra = byR[id].slice().sort((x, y) => ((x.time || 0) - (y.time || 0)) || ((x.id || 0) - (y.id || 0)));
+      let pend = null;
+      ra.forEach((a) => {
+        if (a.skill === "Alzata") { pend = a; return; }
+        if (a.skill === "Attacco" && pend && RES_KEYS.includes(a.result)) {
+          const c = slot(pend.number + "|" + pend.name)[isBagher(pend) ? "bagher" : "palleggio"];
+          c[a.result] += 1; c.tot += 1;
+        }
+        pend = null; /* qualsiasi altra azione spezza il legame alzata → attacco */
+      });
+    });
+  });
+  return out;
+}
+/* Riepilogo di un giocatore. acts = sue azioni (già filtrate per set); st = computeSetTypeStats()[key] (opzionale). null se non ha alzate. */
+function playerSetType(acts, st) {
+  const bag = emptyCounts(), pal = emptyCounts();
+  (acts || []).forEach((a) => {
+    if (a.skill !== "Alzata" || !RES_KEYS.includes(a.result)) return;
+    const c = isBagher(a) ? bag : pal;
+    c[a.result] += 1; c.tot += 1;
+  });
+  const tot = bag.tot + pal.tot;
+  if (!tot) return null;
+  const aB = st && st.bagher ? st.bagher : emptyCounts(), aP = st && st.palleggio ? st.palleggio : emptyCounts();
+  return {
+    tot, nB: bag.tot, nP: pal.tot, share: pct(bag.tot, tot), bag: derive(bag), pal: derive(pal),
+    attB: derive(aB), attP: derive(aP), convB: pct(aB["#"], aB.tot), convP: pct(aP["#"], aP.tot),
+    bagActs: (acts || []).filter(isBagher).sort((a, b) => ((a.set || 1) - (b.set || 1)) || ((a.time || 0) - (b.time || 0)) || ((a.id || 0) - (b.id || 0))),
+  };
+}
+/* Riga per il prompt AI: solo se il giocatore ha almeno un'alzata in bagher */
+function setTypePromptLine(p, st) {
+  const x = playerSetType(p.actions || [], st);
+  if (!x || x.nB === 0) return null;
+  let t = "  Alzate in bagher: " + x.nB + " su " + x.tot + " (" + x.share + "%), con % positività " + pctTxt(x.bag.pos) + ", efficienza " + pctTxt(x.bag.eff) + ", errori (=) " + x.bag["="];
+  if (x.nP > 0) t += " | in palleggio: " + x.nP + " alzate, % positività " + pctTxt(x.pal.pos) + ", efficienza " + pctTxt(x.pal.eff) + ", errori (=) " + x.pal["="];
+  if (x.attB.tot > 0) t += " | attaccanti che chiudono # dopo una sua alzata in bagher: " + pctTxt(x.convB) + " (" + x.attB["#"] + " su " + x.attB.tot + ")" + (x.attP.tot > 0 ? " vs " + pctTxt(x.convP) + " (" + x.attP["#"] + " su " + x.attP.tot + ") dopo palleggio" : "");
+  return t;
+}
+
 /* ================= ANALYTICS AVANZATI (K1/K2, Clutch, Regia, Sub-tag, Bilancio punti) ================= */
 const CLUTCH_MIN = 3;   /* tocchi clutch minimi per mostrare/citare il confronto */
 const CLUTCH_GAP = 3;   /* scarto massimo per punto "pesante" */
 const clutchThreshold = (setN) => (setN === 5 ? 13 : 18); /* 18 nei set a 25, 13 al quinto (a 15) */
 const POINT_CAUSES_WIN = ["Punto diretto", "Errore Battuta Avv.", "Errore Attacco Avv.", "Fallo / Invasione Avv.", "Non specificata"];
 const POINT_CAUSES_LOSE = ["Errore diretto", "Palla caduta (no difesa)", "Fallo / Invasione Noi", "Merito Avversario", "Non specificata"];
-const SUB_FIELDS = ["subType", "blockers", "targetZone", "zone", "ballType"];
+const SUB_FIELDS = ["subType", "blockers", "targetZone", "zone", "ballType", "setType"];
 /* Causale di uno scambio: quella registrata, altrimenti dedotta dai tag; mai undefined */
 function rallyCause(r, ras) {
   if (r.cause) return r.cause;
@@ -939,6 +999,9 @@ function buildPrompt(ps, rot, kpiFn, rallies, actions) {
   let adv = null;
   try { adv = computeAdvancedAnalytics([{ rallies, actions: actions || [], roster: ps.map((p) => ({ number: p.number, name: p.name, role: p.role })) }], "all"); } catch (e) { adv = null; }
   if (adv) L.push("", "DEFINIZIONI ANALISI AVANZATA: K1 = attacchi degli scambi nati da ricezione (cambio palla); K2 = attacchi degli scambi nati da battuta nostra (contrattacco/transizione). Clutch = azioni dal 18° punto (13° al quinto set) di una delle due squadre con scarto di 3 punti o meno; delta clutch = Eff clutch meno Eff normale. I campioni sono piccoli: cita questi dati solo se significativi, in tono costruttivo, senza inventare nulla. HEATMAP = distribuzione dei colpi/battute (zona di arrivo) e dei palloni ricevuti/difesi per zona Z1-Z6, calcolata solo sulle azioni con zona taggata: usa le zone dominanti e la zona più vulnerabile per dare consigli concreti. CLIP ⭐ = momenti chiave segnati dall'allenatore: commentali citando set e punteggio quando servono a spiegare il voto.");
+  let stAll = null;
+  try { stAll = computeSetTypeStats([{ rallies, actions: actions || [] }], "all"); } catch (e) { stAll = null; }
+  if (ps.some((p) => (p.actions || []).some(isBagher))) L.push("", "ALZATE IN BAGHER: alzate eseguite in bagher anziché in palleggio, di solito ricostruzioni in emergenza/fuori zona dopo una ricezione o difesa imprecisa. Non sono un errore in sé: valuta con quale % positività/efficienza il giocatore le gestisce e quanto spesso è costretto a ricostruire così (% sul totale alzate). Cita il dato solo per i giocatori che hanno la riga \"Alzate in bagher\".");
   L.push("", "GIOCATORI:");
   const scoreIdx = buildScoreIndex(rallies);
   ps.forEach((p) => {
@@ -954,6 +1017,7 @@ function buildPrompt(ps, rot, kpiFn, rallies, actions) {
       L.push("  Saldo per rotazione con lui in campo: " + (rr.join("; ") || "n/d"));
     }
     if (adv) { try { advPlayerLines(adv, p).forEach((x) => L.push(x)); } catch (e) {} }
+    try { const sl = setTypePromptLine(p, stAll ? stAll[p.key] : null); if (sl) L.push(sl); } catch (e) {}
     try { dossierPromptLines(p, scoreIdx).forEach((x) => L.push(x)); } catch (e) {}
     const errs = p.actions.filter((a) => a.result === "=").sort((a, b) => a.time - b.time);
     L.push("  Errori diretti (=) con rotazione e tempo: " + (errs.length ? errs.map((a) => { const rr = a.rot || (rallies.find((r) => r.id === a.rallyId) || {}).rot; return `${a.skill} (${rr ? "P" + rr : "P?"}, ${a.time > 0 ? fmt(a.time) : "live"})`; }).join("; ") : "nessuno"));
@@ -1170,6 +1234,7 @@ function computeDossier(p, setNo, ctx) {
     alz: byS.Alzata, sa, saTot: sa.reduce((s, x) => s + x.tot, 0), roleMap: adv ? adv.roleMap : {},
     qual: { good: derive(qual.good), hard: derive(qual.hard) }, hasQual: qual.good.tot + qual.hard.tot > 0,
     sub: adv && adv.sub.players[key] ? adv.sub.players[key] : null,
+    setT: playerSetType(acts, ctx.st ? ctx.st[key] : null),
     zOut: zoneAgg(acts, ["Attacco", "Battuta"], "targetZone"),
     zRec: { all: zoneAgg(acts, ["Ricezione", "Difesa"], "zone"), Ricezione: zoneAgg(acts, ["Ricezione"], "zone"), Difesa: zoneAgg(acts, ["Difesa"], "zone") },
     retRD: pct(rdTot.tot - rdTot["="], rdTot.tot), rdTot: derive(rdTot),
@@ -1190,6 +1255,7 @@ function dossierWhatsApp(p, d, report, videoId, setLabel) {
   L.push("", "*Per fondamentale*");
   d.rows.filter((r) => r.tot > 0).forEach((r) => L.push("• " + r.skill + ": " + r.tot + " (# " + r["#"] + " + " + r["+"] + " - " + r["-"] + " / " + r["/"] + " = " + r["="] + ") Pos " + pctTxt(r.pos) + " Eff " + pctTxt(r.eff)));
   if (d.phase && (d.phase.k1.tot || d.phase.k2.tot)) L.push("", "*Attacco K1 / K2*", "• K1 (cambio palla): " + d.phase.k1.tot + " att., Eff " + pctTxt(d.phase.k1.eff), "• K2 (contrattacco): " + d.phase.k2.tot + " att., Eff " + pctTxt(d.phase.k2.eff));
+  if (d.setT && d.setT.nB > 0) L.push("", "*Alzate in bagher*", "• " + d.setT.nB + " su " + d.setT.tot + " (" + d.setT.share + "%) · Pos " + pctTxt(d.setT.bag.pos) + " · Eff " + pctTxt(d.setT.bag.eff) + " · errori (=) " + d.setT.bag["="] + (d.setT.attB.tot > 0 ? " · attacco # dopo bagher " + pctTxt(d.setT.convB) + (d.setT.attP.tot > 0 ? " vs " + pctTxt(d.setT.convP) + " dopo palleggio" : "") : ""));
   const dz = topZone(d.zOut), rz = topZone(d.zRec.all), wz = weakZone(d.zRec.all);
   if (dz || rz) {
     L.push("", "*Zone*");
@@ -1338,6 +1404,7 @@ function DossierLegend({ open, setOpen }) {
     ["K2 · Contrattacco / Break Point", "battiamo noi", "Battiamo noi, difendiamo e contrattacchiamo: l'azione nasce da difesa e transizione."],
     ["Clutch", "punti pesanti", "Come giochi nei finali di set: quando una squadra è già almeno a 18 (13 al quinto set) e il distacco è di 3 punti o meno."],
     ["Delta On/Off", "% vinti insieme − % vinti senza", "Quanto cambia la squadra quando giochi con un certo compagno rispetto a quando non siete in campo insieme."],
+    ["Alzata in Bagher", "bagher ÷ alzate totali", "Quante delle tue alzate sono nate in bagher invece che in palleggio: di solito sono ricostruzioni d'emergenza dopo una ricezione o una difesa imprecisa. Non è un errore in sé: conta con che qualità le gestisci."],
   ];
   return (
     <section data-dossier-legend="1" className="avoid-break rounded-xl border border-sky-900 bg-slate-900 p-4">
@@ -1376,10 +1443,82 @@ function DossierLegend({ open, setOpen }) {
   );
 }
 
+/* ---- Alzate: palleggio vs bagher (sezione del dossier) ---- */
+function SetTypeSection({ s, videoId, onClip, onEdit }) {
+  if (!s) return null;
+  const rows = [
+    ["Palleggio", s.nP, s.pal, s.attP, s.convP, "text-sky-400"],
+    ["🤲 Bagher", s.nB, s.bag, s.attB, s.convB, "text-amber-400"],
+  ];
+  const dPos = s.nB > 0 && s.nP > 0 && s.bag.pos !== null && s.pal.pos !== null ? s.bag.pos - s.pal.pos : null;
+  const clips = s.bagActs || [];
+  return (
+    <section className="avoid-break">
+      <DosH sub="Quante alzate nascono in bagher (ricostruzione d'emergenza / fuori zona) e con quale rendimento">🤲 Alzate: palleggio vs bagher</DosH>
+      <div className="rounded-xl border border-slate-800 p-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          <p className="text-sm">Alzate in Bagher: <b className="text-base text-amber-400">{s.nB} su {s.tot} ({s.share}%)</b></p>
+          <p className="text-[11px] text-slate-500">le altre {s.nP} in palleggio</p>
+        </div>
+        <div className="mt-2 flex h-2.5 w-full overflow-hidden rounded-full bg-slate-800" title={"Bagher " + s.share + "%"}>
+          <div className="bg-amber-400" style={{ width: s.share + "%" }} />
+        </div>
+        {s.nB === 0 ? (
+          <p className="mt-2 text-xs text-slate-500">Nessuna alzata in bagher registrata in questo filtro (se in partita non sono state segnate con 🤲 Bagher, non compaiono qui).</p>
+        ) : (
+          <>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full min-w-[520px] text-xs tabular-nums">
+                <thead className="text-slate-400">
+                  <tr className="text-right"><th className="p-1 text-left">Tocco</th><th className="p-1">Alzate</th><th className="p-1">% Positività (#/+)</th><th className="p-1">% Efficienza</th><th className="p-1 text-rose-400">Errori (=)</th><th className="p-1">Attacco # dopo l'alzata</th></tr>
+                </thead>
+                <tbody>
+                  {rows.map(([l, n, c, at, cv, cls]) => (
+                    <tr key={l} className={"border-t border-slate-800 text-right " + (n === 0 ? "opacity-50" : "")}>
+                      <td className={"p-1 text-left font-semibold " + cls}>{l}</td>
+                      <td className="p-1">{n}</td>
+                      <td className="p-1">{pctTxt(c.pos)}</td>
+                      <td className="p-1">{pctTxt(c.eff)}</td>
+                      <td className="p-1 text-rose-400">{c["="]}</td>
+                      <td className="p-1">{at.tot > 0 ? at["#"] + " su " + at.tot + " (" + pctTxt(cv) + ")" : "n/d"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <ul className="mt-2 space-y-0.5 text-xs text-slate-300">
+              {dPos !== null && <li>{dPos === 0 ? "Stessa positività nei due tocchi." : "In bagher la positività è di " + Math.abs(dPos) + " punti " + (dPos < 0 ? "più bassa" : "più alta") + " rispetto al palleggio."}</li>}
+              {s.attB.tot === 0 && s.attP.tot === 0 && <li className="text-slate-500">Trasformazione in punto non disponibile: servono scambi chiusi con alzata e attacco registrati nello stesso scambio.</li>}
+              {s.nB < 5 && <li className="text-slate-500">Campione piccolo (meno di 5 alzate in bagher): leggi le percentuali con prudenza.</li>}
+            </ul>
+            <p className="mt-1 text-[11px] text-slate-500">Attacco # dopo l'alzata = il primo attacco registrato dopo quell'alzata, nello stesso scambio, chiuso con punto (#).</p>
+            {videoId && onClip && clips.length > 0 && (
+              <div className="no-print mt-3">
+                <p className="mb-1 text-[11px] font-semibold text-slate-400">🎬 Rivedi le alzate in bagher ({clips.length})</p>
+                <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
+                  {clips.map((a) => (
+                    <span key={a.id} className="inline-flex items-stretch">
+                      <button onClick={() => onClip(a.time)} className={"flex items-center gap-1 bg-slate-800 px-2 py-1 text-xs hover:bg-slate-700 " + (onEdit ? "rounded-l-md" : "rounded-md")}>
+                        <Play className="h-3 w-3" /><span className="font-mono">{fmt(a.time)}</span><span className="text-slate-400">Set {a.set || 1}</span><b className={RESULT_TEXT[a.result]}>{a.result}</b>
+                      </button>
+                      {onEdit && <button onClick={() => onEdit(a)} className="rounded-r-md border-l border-slate-700 bg-slate-800 px-1.5 text-xs hover:bg-slate-700" aria-label="Modifica azione" title="Modifica azione">✏️</button>}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
 /* ---- Dossier del singolo giocatore ---- */
 function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink, onCopy, onPrint }) {
   const [rm, setRm] = useState("all");
   const [openSk, setOpenSk] = useState(null);
+  const [clipF, setClipF] = useState("all");
   const nAct = (s) => (d.byS[s] ? d.byS[s].tot : 0);
   const showAtt = !d.setter && p.role !== "Libero" && (nAct("Attacco") > 0 || (d.phase && d.phase.k1.tot + d.phase.k2.tot > 0));
   const showRecv = p.role === "Libero" || p.role === "Schiacciatore" || nAct("Ricezione") + nAct("Difesa") > 0;
@@ -1390,6 +1529,8 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
   const phDiff = k1 && k2 && k1.tot >= 3 && k2.tot >= 3 && k1.eff !== null && k2.eff !== null ? k1.eff - k2.eff : null;
   const topOut = topZone(d.zOut), topRec = topZone(rdAgg), weakRec = weakZone(rdAgg);
   const allActs = (p.actions || []).slice().sort((a, b) => (a.time || 0) - (b.time || 0));
+  const nBag = allActs.filter(isBagher).length;
+  const shownActs = clipF === "bagher" && nBag > 0 ? allActs.filter(isBagher) : allActs;
   const subAtt = d.sub && d.sub.Attacco ? d.sub.Attacco : null;
   return (
     <article data-dossier="1" data-key={p.key} className="dossier space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-4">
@@ -1529,6 +1670,8 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
         </section>
       )}
 
+      <SetTypeSection s={d.setT} videoId={videoId} onClip={onClip} onEdit={onEdit} />
+
       <section className="grid gap-3 md:grid-cols-2">
         <div className="avoid-break rounded-xl border border-slate-800 p-3">
           <DosH sub="Saldo ± della squadra (scambi vinti − persi) con te in campo, per rotazione">Rotazioni</DosH>
@@ -1602,11 +1745,17 @@ function PlayerDossier({ p, d, report, videoId, setLabel, onClip, onEdit, onLink
       {videoId && allActs.length > 0 && (
         <details className="no-print">
           <summary className="cursor-pointer text-xs font-semibold text-slate-400">🎬 Tutte le azioni ({allActs.length}) · rivedi le clip</summary>
+          {nBag > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1 text-xs">
+              <button onClick={() => setClipF("all")} className={"rounded-full px-3 py-1 font-semibold " + (clipF === "all" ? "bg-orange-500 text-slate-950" : "bg-slate-800 text-slate-300 hover:bg-slate-700")}>Tutte ({allActs.length})</button>
+              <button onClick={() => setClipF("bagher")} className={"rounded-full px-3 py-1 font-semibold " + (clipF === "bagher" ? "bg-amber-400 text-slate-950" : "bg-slate-800 text-slate-300 hover:bg-slate-700")}>🤲 Alzata in Bagher ({nBag})</button>
+            </div>
+          )}
           <div className="mt-2 flex max-h-32 flex-wrap gap-1 overflow-y-auto">
-            {allActs.slice().reverse().map((a) => (
+            {shownActs.slice().reverse().map((a) => (
               <span key={a.id} className="inline-flex items-stretch">
                 <button onClick={() => onClip(a.time)} className={"flex items-center gap-1 bg-slate-800 px-2 py-1 text-xs hover:bg-slate-700 " + (onEdit ? "rounded-l-md" : "rounded-md")}>
-                  <Play className="h-3 w-3" /><span className="font-mono">{fmt(a.time)}</span> {a.skill}<b className={RESULT_TEXT[a.result]}>{a.result}</b>
+                  <Play className="h-3 w-3" /><span className="font-mono">{fmt(a.time)}</span> {a.skill}{isBagher(a) ? " 🤲" : ""}<b className={RESULT_TEXT[a.result]}>{a.result}</b>
                 </button>
                 {onEdit && <button onClick={() => onEdit(a)} className="rounded-r-md border-l border-slate-700 bg-slate-800 px-1.5 text-xs hover:bg-slate-700" aria-label="Modifica azione" title="Modifica azione">✏️</button>}
               </span>
@@ -1633,10 +1782,11 @@ function PagelleDossier({ ps, roster, rallies, actions, reports, videoId, onClip
   const sets = React.useMemo(() => Array.from(new Set(rs.map((r) => r.set || 1).concat(ac.map((a) => a.set || 1)))).sort((a, b) => a - b), [rs, ac]);
   const sNo = setNo === "all" || sets.includes(setNo) ? setNo : "all";
   const ctx = React.useMemo(() => {
-    let kpi = null, adv = null;
+    let kpi = null, adv = null, st = null;
     try { kpi = computeKpi(rs, ac, sNo); } catch (e) { kpi = null; }
     try { adv = computeAdvancedAnalytics([{ rallies: rs, actions: ac, roster: roster || [] }], sNo); } catch (e) { adv = null; }
-    return { rallies: rs, kpi: kpi || { rot: {}, pl: {} }, adv, scoreIdx: buildScoreIndex(rs) };
+    try { st = computeSetTypeStats([{ rallies: rs, actions: ac }], sNo); } catch (e) { st = null; }
+    return { rallies: rs, kpi: kpi || { rot: {}, pl: {} }, adv, st, scoreIdx: buildScoreIndex(rs) };
   }, [rs, ac, roster, sNo]);
   const list = React.useMemo(() => ps.map((p) => { let d = null; try { d = computeDossier(p, sNo, ctx); } catch (e) { d = null; } return { p, d }; }).filter((x) => x.d && (x.d.total.tot > 0 || x.d.v.n > 0)), [ps, sNo, ctx]);
   const selOk = sel !== "all" && list.some((x) => x.p.key === sel);
@@ -2790,6 +2940,15 @@ function EditActionModal({ draft, setDraft, roster, onSave, onCancel }) {
             ))}
           </div>
         )}
+        {draft.skill === "Alzata" && (
+          <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-950/40 p-2">
+            <div className="text-xs font-bold uppercase tracking-wide text-slate-400">Tocco dell'alzata <span className="font-normal normal-case text-slate-500">(di base palleggio)</span></div>
+            <div className="flex flex-wrap gap-1.5">
+              <button onClick={() => setDraft((d) => { const n = { ...d.sub }; delete n.setType; return { ...d, sub: n }; })} className={pillCls(draft.sub.setType !== "bagher", "sky")}>Palleggio</button>
+              <button onClick={() => setDraft((d) => ({ ...d, sub: { ...d.sub, setType: "bagher" } }))} className={pillCls(draft.sub.setType === "bagher", "orange")}>🤲 Bagher</button>
+            </div>
+          </div>
+        )}
         <div>
           <label className="mb-1 block text-xs font-semibold text-slate-400">Timestamp video <span className="font-normal text-slate-500">(mm:ss, h:mm:ss o secondi)</span></label>
           <div className="flex items-center gap-2">
@@ -2829,6 +2988,8 @@ function VolleyScout() {
 
   const [selPlayer, setSelPlayer] = useState(null);
   const [selSkill, setSelSkill] = useState(null);
+  const selSkillRef = useRef(null);
+  selSkillRef.current = selSkill;
   const [actions, setActions] = useState(() => (Array.isArray(S.actions) ? S.actions : []));
   const [flash, setFlash] = useState("");
   const [editDraft, setEditDraft] = useState(null);
@@ -2848,6 +3009,7 @@ function VolleyScout() {
   const [toast, setToast] = useState("");
   const [tab, setTab] = useState("scout");
   const [flagNext, setFlagNext] = useState(false);
+  const [logF, setLogF] = useState("all"); /* filtro Registro azioni: "all" | "bagher" */
   const [subTags, setSubTags] = useState({});
   const [causeBar, setCauseBar] = useState(null);
   useEffect(() => { setSubTags({}); }, [selSkill]); /* cambio/azzeramento fondamentale = sub-tag puliti */
@@ -2976,6 +3138,9 @@ function VolleyScout() {
       else if (e.key === "ArrowLeft") { e.preventDefault(); skip(-3); }
       else if (e.key === "ArrowRight") { e.preventDefault(); skip(3); }
       else if (e.key === "s" || e.key === "S") { setFlagNext((v) => !v); }
+      else if ((e.key === "b" || e.key === "B") && !e.ctrlKey && !e.metaKey && !e.altKey && selSkillRef.current === "Alzata") {
+        setSubTags((st) => { const n = { ...st }; if (n.setType === "bagher") delete n.setType; else n.setType = "bagher"; return n; }); /* B = alzata in bagher */
+      }
       else if (e.key === "Escape") { setSelPlayer(null); setSelSkill(null); }
     };
     window.addEventListener("keydown", onKey);
@@ -2993,6 +3158,7 @@ function VolleyScout() {
     if (!player) return;
     const extra = {};
     (SUB_SPEC[selSkill] || []).forEach((g) => { if (subTags[g.k] !== undefined) extra[g.k] = subTags[g.k]; });
+    if (selSkill === "Alzata" && subTags.setType === "bagher") extra.setType = "bagher"; /* palleggio = default implicito, non salvato */
     setActions((a) => [
       ...a,
       {
@@ -3010,11 +3176,12 @@ function VolleyScout() {
         rallyId: null,
       },
     ]);
-    setFlash(`#${player.number} ${selSkill}${extra.subType ? " · " + extra.subType : ""} ${result} @ ${fmt(time)}`);
+    setFlash(`#${player.number} ${selSkill}${extra.subType ? " · " + extra.subType : ""}${extra.setType === "bagher" ? " · 🤲 Bagher" : ""} ${result} @ ${fmt(time)}`);
     setTimeout(() => setFlash(""), 1800);
     setSelSkill(null);
     setFlagNext(false);
   };
+  const toggleBagher = () => setSubTags((st) => { const n = { ...st }; if (n.setType === "bagher") delete n.setType; else n.setType = "bagher"; return n; });
   const toggleFlag = (id) => setActions((as) => as.map((a) => (a.id === id ? { ...a, aiFlag: !a.aiFlag } : a)));
 
   const deleteAction = (id) => setActions((a) => a.filter((x) => x.id !== id));
@@ -3036,6 +3203,7 @@ function VolleyScout() {
       const n = { ...a };
       SUB_FIELDS.forEach((f) => { delete n[f]; });
       (SUB_SPEC[d.skill] || []).forEach((g) => { if (d.sub[g.k] !== undefined) n[g.k] = d.sub[g.k]; });
+      if (d.skill === "Alzata" && d.sub.setType === "bagher") n.setType = "bagher";
       if (pl) { n.number = pl.number; n.name = pl.name; n.role = pl.role; }
       n.skill = d.skill; n.result = d.result; n.aiFlag = d.aiFlag; n.time = t;
       return n;
@@ -3068,11 +3236,13 @@ function VolleyScout() {
   const exportCSV = () => {
     const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
     const rows = [["Timestamp", "Secondi", "Maglia", "Giocatore", "Ruolo", "Fondamentale", "Esito", "Dettaglio", "Muro", "Zona"]]
-      .concat(actions.map((a) => [fmt(a.time), a.time, a.number, a.name, a.role, a.skill, a.result, [a.subType, a.ballType].filter(Boolean).join(" / "), a.blockers === undefined || a.blockers === null ? "" : a.blockers, a.targetZone || a.zone || ""]));
+      .concat(actions.map((a) => [fmt(a.time), a.time, a.number, a.name, a.role, a.skill, a.result, [a.subType, a.ballType, isBagher(a) ? "Bagher" : ""].filter(Boolean).join(" / "), a.blockers === undefined || a.blockers === null ? "" : a.blockers, a.targetZone || a.zone || ""]));
     download("scouting-partita.csv", "\ufeff" + rows.map((r) => r.map(esc).join(";")).join("\n"), "text/csv;charset=utf-8");
   };
 
   const stats = computeStats(actions);
+  const nBagher = actions.filter(isBagher).length;
+  const logFilter = nBagher > 0 ? logF : "all";
 
   const showToast = (msg, ms = 2200) => { setToast(msg); setTimeout(() => setToast(""), ms); };
 
@@ -3599,6 +3769,13 @@ function VolleyScout() {
               </div>
             </div>
 
+            {selPlayer && selSkill === "Alzata" && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/40 p-2">
+                <h3 className="w-full text-xs font-bold uppercase tracking-wide text-slate-400 sm:w-auto">Tocco <span className="font-normal normal-case text-slate-500">(facoltativo · senza tocco = palleggio)</span></h3>
+                <button onClick={() => setSubTags((st) => { const n = { ...st }; delete n.setType; return n; })} className={`min-h-[44px] flex-1 rounded-lg px-3 py-2 text-sm font-semibold transition ${subTags.setType !== "bagher" ? "bg-sky-500 text-sky-950" : "bg-slate-800 hover:bg-slate-700"}`}>Palleggio</button>
+                <button onClick={toggleBagher} aria-pressed={subTags.setType === "bagher"} className={`min-h-[44px] flex-1 rounded-lg px-3 py-2 text-sm font-bold transition ${subTags.setType === "bagher" ? "bg-amber-400 text-amber-950" : "bg-slate-800 hover:bg-slate-700"}`}>🤲 Bagher <span className="font-normal opacity-70">(B)</span></button>
+              </div>
+            )}
             {selPlayer && selSkill && SUB_SPEC[selSkill] && (
               <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-950/40 p-2">
                 <h3 className="text-xs font-bold uppercase tracking-wide text-slate-400">Dettaglio oggettivo <span className="font-normal normal-case text-slate-500">(opzionale · tocca per scegliere, ritocca per togliere)</span></h3>
@@ -3767,6 +3944,12 @@ function VolleyScout() {
               </button>
             </div>
           </div>
+          {nBagher > 0 && (
+            <div className="flex flex-wrap gap-2 border-b border-slate-800 px-3 py-2">
+              <button onClick={() => setLogF("all")} className={`rounded-full px-3 py-1.5 text-xs font-semibold ${logFilter === "all" ? "bg-orange-500 text-slate-950" : "bg-slate-800 text-slate-200"}`}>Tutte ({actions.length})</button>
+              <button onClick={() => setLogF("bagher")} className={`rounded-full px-3 py-1.5 text-xs font-semibold ${logFilter === "bagher" ? "bg-amber-400 text-slate-950" : "bg-slate-800 text-slate-200"}`}>🤲 Alzata in Bagher ({nBagher})</button>
+            </div>
+          )}
           <div className="flex-1 overflow-auto">
             {actions.length === 0 ? (
               <p className="p-6 text-center text-slate-400">Nessuna azione registrata. Scegli giocatore, fondamentale e valutazione per creare il primo tag.</p>
@@ -3784,7 +3967,7 @@ function VolleyScout() {
                   </tr>
                 </thead>
                 <tbody>
-                  {actions.slice().reverse().map((a) => (
+                  {actions.slice().reverse().filter((a) => logFilter !== "bagher" || isBagher(a)).map((a) => (
                     <tr
                       key={a.id}
                       onClick={() => jumpTo(a.time)}
@@ -3959,10 +4142,11 @@ function AthleteView({ data, onSwitch }) {
   const stat = computeStats(actions.map((a) => ({ ...a, number, name, role })))[0];
   const scoreIdx = React.useMemo(() => buildScoreIndex(ext ? ext.rallies : []), [ext]);
   const resOk = (k, a) => (k === "all" ? true : k === "star" ? !!a.aiFlag : a.result === k);
-  const skillOk = (a) => skillF === "all" || a.skill === skillF;
+  const skillOk = (a) => skillF === "all" || (skillF === "bagher" ? isBagher(a) : a.skill === skillF);
   const visible = actions.filter((a) => skillOk(a) && resOk(filter, a));
   const countOf = (k) => actions.filter((a) => skillOk(a) && resOk(k, a)).length;
   const nStar = actions.filter((a) => a.aiFlag).length;
+  const nBagherA = actions.filter(isBagher).length;
   const chips = FILTERS.concat(nStar > 0 || ext ? [{ key: "star", label: "⭐ Giocate chiave" }] : []);
   const skillsPresent = SKILLS.filter((s) => actions.some((a) => a.skill === s));
 
@@ -4146,6 +4330,11 @@ function AthleteView({ data, onSwitch }) {
                   {s === "all" ? "Tutti i fondamentali" : s}
                 </button>
               ))}
+              {nBagherA > 0 && (
+                <button onClick={() => setSkillF(skillF === "bagher" ? "all" : "bagher")} className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-semibold ${skillF === "bagher" ? "bg-amber-400 text-slate-950" : "bg-slate-800 text-slate-200"}`}>
+                  🤲 Alzata in Bagher ({nBagherA})
+                </button>
+              )}
             </div>
             <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
               {chips.map((f) => (
